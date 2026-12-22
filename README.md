@@ -72,11 +72,15 @@ python -m pip install -e ../shakemap-docker
 
 After installation succeeds, run setup. It creates `deployment.env` from the
 template and prepares `runtime/` and the PyFinder folders inside it.
-It preserves existing files.
 
 ```sh
 make setup
 ```
+
+> **Already have a `deployment.env`?** `git pull` updates the template
+> (`deployment.env.example`). Running `make setup` again leaves your settings
+> unchanged and points out obsolete paths. Keep your existing values if you
+> already completed step 2.
 
 > **In a new terminal** return to `pyfinder-deploy` and run
 > `source ../.venv/bin/activate`. Run the rest of this guide from that directory.

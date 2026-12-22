@@ -112,9 +112,11 @@ def read_settings(path, *, warning_handler=None):
         if separator and key in old_paths:
             if value and Path(value) != old_paths[key]:
                 raise DeploymentError(
-                    f"Configuration line {number}: {key} conflicts with the automatic runtime. "
-                    "Check the files under pyfinder-deploy/runtime/ before removing this obsolete line."
+                    f"Line {number} sets {key} to a different path. "
+                    "Check where your data is stored before removing this line. "
+                    "Deployment is blocked until the paths agree."
                 )
+            warn(f"You can remove line {number} ({key}). This path is set automatically.")
             continue
 
         if not separator or key not in KEYS | OPTIONAL_KEYS or key in settings:
@@ -316,8 +318,9 @@ def setup(destination=None):
                 operation = "write configuration"
                 selected_path = destination
                 stream.write(template)
+            created = True
         except FileExistsError:
-            print(f"Existing configuration preserved: {destination}")
+            created = False
 
         for path in paths:
             operation = "create runtime directory"
@@ -330,11 +333,21 @@ def setup(destination=None):
             "Existing files were preserved; inspect any partially created setup files"
         ) from exc
 
-    print(f"PyFinder directories prepared at {PYFINDER_RUNTIME / 'pyfinder'}. Ownership is unchanged.")
-    print(
-        f"For a new installation, fill in the two repository paths and ShakeMap URL in {destination}. "
-        "Leave PYFINDER_SHAKEMAP_ENABLED=false until the live startup step in README.md."
-    )
+    print(f"PyFinder and ShakeMap use the shared folder {PYFINDER_RUNTIME}.")
+    if created:
+        print(f"Created {destination} from deployment.env.example.")
+        print("Enter the two repository paths and the ShakeMap URL in this file.")
+        print("Leave PYFINDER_SHAKEMAP_ENABLED=false until the live startup step in README.md.")
+        return
+
+    print(f"Setup left {destination} unchanged.")
+    print("When you run git pull, changes to deployment.env.example stay in the template.")
+    # Setup preserves local edits even when a setting needs attention. Use
+    # the same parser as the deployment commands to identify obsolete lines.
+    try:
+        read_settings(destination, warning_handler=print)
+    except DeploymentError as error:
+        print(f"Review your settings before deployment. {error}")
 
 
 def get_json(url):
@@ -522,6 +535,8 @@ def dispatch(args):
         return check(sys.modules[__name__], args.config, json_output=args.json)
     if args.action == "setup":
         setup(args.config)
+        # Keep setup guidance ahead of the completion message in captured logs.
+        sys.stdout.flush()
         return
     progress(f"Reading configuration: {args.config}")
     settings = load_settings(args.config)

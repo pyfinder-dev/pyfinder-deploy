@@ -401,10 +401,13 @@ The caller is the PyFinder container. Use this procedure when changing its
 image, packaged coverage or container settings. A restart alone reuses the
 existing image and settings.
 
-> **Older settings files.** You can remove `SHAKEMAP_RUNTIME_ROOT` and
-> `PYFINDER_SHAKEMAP_INPUT_DIRECTORY` from `deployment.env`. The tools accept
-> the old default paths and reject conflicting ones. If you used another
-> location, check where your data is stored before continuing.
+> **Upgrading an existing installation?** Git tracks `deployment.env.example`.
+> Your local `deployment.env` stays unchanged after `git pull` and `make setup`.
+> Setup identifies obsolete settings by name and line number. If
+> `SHAKEMAP_RUNTIME_ROOT` or `PYFINDER_SHAKEMAP_INPUT_DIRECTORY` still uses
+> the default path, you can remove that line. If setup reports a different
+> path, confirm that your data is in `pyfinder-deploy/runtime/` before removing
+> the line. Setup never moves data.
 
 ### 1. Save files before removing PyFinder
 
