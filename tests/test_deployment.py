@@ -41,12 +41,10 @@ class DeploymentTests(unittest.TestCase):
         self.settings = {
             "PYFINDER_REPOSITORY": str(self.pyfinder),
             "SHAKEMAP_REPOSITORY": str(self.shakemap),
-            "SHAKEMAP_RUNTIME_ROOT": str(self.runtime),
             "SHAKEMAP_PORT": "9010",
             "SHAKEMAP_MAX_CONCURRENT": "10",
             "PYFINDER_SHAKEMAP_ENABLED": "false",
             "PYFINDER_SHAKEMAP_URL": "",
-            "PYFINDER_SHAKEMAP_INPUT_DIRECTORY": deployment.INPUT_TARGET,
             "PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS": "30",
             "PYFINDER_SHAKEMAP_OVERWRITE": "true",
         }
@@ -60,9 +58,7 @@ class DeploymentTests(unittest.TestCase):
                                   live=options.get("live", False), data_action=options.get("data_action"))
 
     def configure_service(self):
-        self.settings["SHAKEMAP_RUNTIME_ROOT"] = str(self.runtime)
         (self.runtime / "shakemap/data/inputs").mkdir(parents=True, exist_ok=True)
-        self.write_config()
 
     def scheduler_database(self):
         """Build shared temporary state without importing application startup."""
@@ -425,12 +421,12 @@ class DeploymentTests(unittest.TestCase):
                 deployment.load_settings(destination)
 
             completed = template
-            for key in ("PYFINDER_REPOSITORY", "SHAKEMAP_REPOSITORY", "SHAKEMAP_RUNTIME_ROOT"):
+            for key in ("PYFINDER_REPOSITORY", "SHAKEMAP_REPOSITORY"):
                 completed = completed.replace(key + "=\n", key + "=" + self.settings[key] + "\n")
             completed = completed.replace("PYFINDER_SHAKEMAP_URL=\n", "PYFINDER_SHAKEMAP_URL=http://service.example:9010\n")
             destination.write_text(completed)
             loaded = deployment.load_settings(destination)
-            self.assertEqual(loaded["SHAKEMAP_RUNTIME_ROOT"], str(self.runtime))
+            self.assertEqual(deployment.service_arguments(loaded)[:2], ["--runtime-root", str(self.runtime)])
             self.assertEqual(loaded["PYFINDER_SHAKEMAP_ENABLED"], "false")
             self.assertEqual(loaded["PYFINDER_ALERT_CONFIG"], "")
 
@@ -443,16 +439,13 @@ class DeploymentTests(unittest.TestCase):
                            ("PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS", "nan"),
                            ("PYFINDER_SHAKEMAP_ENABLED", "yes"),
                            ("PYFINDER_SHAKEMAP_INPUT_DIRECTORY", "/wrong")):
-            original = self.settings[key]
-            self.settings[key] = value
-            self.write_config()
-            with self.subTest(key=key), self.assertRaises(deployment.DeploymentError):
-                deployment.load_settings(self.config)
-            self.settings[key] = original
+            with self.subTest(key=key), patch.dict(self.settings, {key: value}):
+                self.write_config()
+                with self.assertRaises(deployment.DeploymentError):
+                    deployment.load_settings(self.config)
 
     def test_unconfigured_operations_have_no_command_side_effects(self):
-        self.settings["SHAKEMAP_RUNTIME_ROOT"] = ""
-        self.write_config()
+        self.runtime.rename(self.root / "unavailable-runtime")
         for action, component in (("start", "pyfinder"), ("start", "shakemap"),
                                   ("finalize", "shakemap"), ("verify", None)):
             with self.subTest(action=action, component=component), patch.object(deployment, "run") as run:
@@ -571,12 +564,12 @@ class DeploymentTests(unittest.TestCase):
         self.settings["SHAKEMAP_RUNTIME_ROOT"] = str(external)
         self.write_config()
         with patch.object(deployment, "run") as run:
-            with self.assertRaisesRegex(deployment.DeploymentError, "canonical runtime"):
+            with self.assertRaisesRegex(deployment.DeploymentError, "SHAKEMAP_RUNTIME_ROOT"):
                 deployment.dispatch(self.arguments("start", "shakemap"))
             run.assert_not_called()
         self.assertEqual(list(external.iterdir()), [])
 
-        self.settings["SHAKEMAP_RUNTIME_ROOT"] = str(self.runtime)
+        del self.settings["SHAKEMAP_RUNTIME_ROOT"]
         self.write_config()
         with (
             patch.object(Path, "resolve", side_effect=PermissionError("private-filesystem-detail")),
@@ -662,12 +655,13 @@ class DeploymentTests(unittest.TestCase):
                 "Type": "bind", "Source": str(self.runtime / "shakemap/data" / name),
                 "Destination": f"/home/sysop/runtime/shakemap/data/{name}", "RW": False,
             })
+        caller_settings = self.settings | {"PYFINDER_SHAKEMAP_INPUT_DIRECTORY": deployment.INPUT_TARGET}
         caller = {
             "Image": "image-id",
             "Mounts": [parent.copy()],
             "State": {"Running": True},
             "Config": {
-                "Env": [f"{key}={self.settings[key]}" for key in deployment.APPLICATION_KEYS],
+                "Env": [f"{key}={caller_settings[key]}" for key in deployment.APPLICATION_KEYS],
             },
         }
         return [{"Id": "image-id"}, service, {"Id": "image-id"}, caller]

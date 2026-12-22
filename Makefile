@@ -9,7 +9,7 @@ export COMPONENT DATA_ACTION EVIDENCE
 help:
 	@echo 'First installation'
 	@echo '  1. Install the host tools as shown in README.md and run make setup.'
-	@echo '  2. Fill in the four required settings in deployment.env. Keep integration disabled.'
+	@echo '  2. Set the two repository paths and ShakeMap URL in deployment.env. Keep integration disabled.'
 	@echo '  3. Run make build COMPONENT=pyfinder and make build COMPONENT=shakemap.'
 	@echo '     Run make data COMPONENT=shakemap DATA_ACTION=provision for the global grids'
 	@echo '     or import local copies as shown in docs/data-preparation.md.'

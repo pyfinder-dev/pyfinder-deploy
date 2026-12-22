@@ -43,11 +43,9 @@ class CallerBoundaryTests(unittest.TestCase):
         runtime_patch.start()
         self.addCleanup(runtime_patch.stop)
         self.settings = {
-            "SHAKEMAP_RUNTIME_ROOT": str(self.runtime),
             "PYFINDER_REPOSITORY": str(self.source),
             "PYFINDER_SHAKEMAP_ENABLED": "false",
             "PYFINDER_SHAKEMAP_URL": "http://service.test:9010",
-            "PYFINDER_SHAKEMAP_INPUT_DIRECTORY": probe.deployment.INPUT_TARGET,
             "PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS": "30",
             "PYFINDER_SHAKEMAP_OVERWRITE": "true",
         }

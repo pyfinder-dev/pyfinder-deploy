@@ -62,25 +62,10 @@ It preserves existing files and ownership. If you've already completed
 [step 2](../README.md#2-set-paths-and-the-shakemap-address), skip this section
 unless your paths or network settings have changed.
 
-Fill in the three blank paths and the ShakeMap URL. To get the paths, run
-these commands and copy the results in order into the settings below.
-
-```sh
-(cd ../pyfinder && pwd -P)
-(cd ../shakemap-docker && pwd -P)
-(cd runtime && pwd -P)
-```
-
-| Output | Setting in `deployment.env` |
-| --- | --- |
-| First | `PYFINDER_REPOSITORY` |
-| Second | `SHAKEMAP_REPOSITORY` |
-| Third | `SHAKEMAP_RUNTIME_ROOT` |
-
-**The shared folder is fixed.** Both containers use this checkout's
-`pyfinder-deploy/runtime`. The third setting confirms its full physical path.
-A different directory or a symbolic link fails validation. Alternate settings
-files do not change this rule. Setup never moves data.
+Set the two repository paths and the ShakeMap URL. The deployment tools
+automatically use this checkout's `runtime/` and share its
+`shakemap/data/inputs/` folder with PyFinder. Choosing another settings file
+doesn't change the data location. Setup never moves data.
 
 - Use one literal `KEY=value` per line. Spaces inside paths are fine.
 - Omit quotes, `export`, inline comments and shell shortcuts such as `~` and
@@ -137,7 +122,6 @@ PyFinder itself.
 | --- | --- |
 | `SHAKEMAP_MAX_CONCURRENT` | Allows 10 simultaneous calculations. To change the limit, use a positive integer. |
 | `PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS` | Allows 30 seconds per request. To change the timeout, use a positive number of seconds. |
-| `PYFINDER_SHAKEMAP_INPUT_DIRECTORY` | Fixed at `/home/sysop/runtime/shakemap/data/inputs` inside both containers. |
 
 The template starts with `PYFINDER_SHAKEMAP_ENABLED=false`. Leave it disabled
 through the [installation checks](../README.md#4-check-pyfinder-before-starting-live-processing).
@@ -231,7 +215,9 @@ The helper checks the files and creates their destination folders.
 Finalization prepares the installation test data, copies missing regional
 profile folders and checks the grids inside ShakeMap.
 
-Both containers see the entire host `runtime/` folder at `/home/sysop/runtime`.
+Docker mounts `pyfinder-deploy/runtime/` at `/home/sysop/runtime` inside both
+containers. This is one shared directory. You don't need to create a separate
+folder under `/home/sysop` on the host.
 The account with user and group IDs `1000:1000` needs access to these paths.
 
 | Location under `runtime/` | Use |
@@ -414,6 +400,11 @@ profile check and a representative calculation before using the model live.
 The caller is the PyFinder container. Use this procedure when changing its
 image, packaged coverage or container settings. A restart alone reuses the
 existing image and settings.
+
+> **Older settings files.** You can remove `SHAKEMAP_RUNTIME_ROOT` and
+> `PYFINDER_SHAKEMAP_INPUT_DIRECTORY` from `deployment.env`. The tools accept
+> the old default paths and reject conflicting ones. If you used another
+> location, check where your data is stored before continuing.
 
 ### 1. Save files before removing PyFinder
 

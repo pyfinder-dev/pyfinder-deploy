@@ -20,16 +20,19 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 PYFINDER_RUNTIME = ROOT / "runtime"
 INPUT_TARGET = "/home/sysop/runtime/shakemap/data/inputs"
-APPLICATION_KEYS = (
+INPUT_KEY = "PYFINDER_SHAKEMAP_INPUT_DIRECTORY"
+CONFIGURED_APPLICATION_KEYS = (
     "PYFINDER_SHAKEMAP_ENABLED",
     "PYFINDER_SHAKEMAP_URL",
-    "PYFINDER_SHAKEMAP_INPUT_DIRECTORY",
     "PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS",
     "PYFINDER_SHAKEMAP_OVERWRITE",
 )
+# Both containers mount this checkout's runtime/. PyFinder still needs the
+# input path inside that mount, but operators never have to supply either path.
+APPLICATION_KEYS = (*CONFIGURED_APPLICATION_KEYS, INPUT_KEY)
 OPTIONAL_KEYS = {"PYFINDER_ALERT_CONFIG"}
-KEYS = set(APPLICATION_KEYS) | {
-    "PYFINDER_REPOSITORY", "SHAKEMAP_REPOSITORY", "SHAKEMAP_RUNTIME_ROOT",
+KEYS = set(CONFIGURED_APPLICATION_KEYS) | {
+    "PYFINDER_REPOSITORY", "SHAKEMAP_REPOSITORY",
     "SHAKEMAP_PORT", "SHAKEMAP_MAX_CONCURRENT",
 }
 
@@ -89,6 +92,9 @@ def read_settings(path, *, warning_handler=None):
         )
 
     settings = {}
+    # Existing installations may still have these lines. Never silently switch
+    # an operator who specified a different path to another data directory.
+    old_paths = {"SHAKEMAP_RUNTIME_ROOT": PYFINDER_RUNTIME, INPUT_KEY: Path(INPUT_TARGET)}
     warned_saved_selector = False
     for number, line in enumerate(contents.splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
@@ -101,6 +107,14 @@ def read_settings(path, *, warning_handler=None):
                     "remove it from deployment.env and use PyFinder regional-configurations"
                 )
                 warned_saved_selector = True
+            continue
+
+        if separator and key in old_paths:
+            if value and Path(value) != old_paths[key]:
+                raise DeploymentError(
+                    f"Configuration line {number}: {key} conflicts with the automatic runtime. "
+                    "Check the files under pyfinder-deploy/runtime/ before removing this obsolete line."
+                )
             continue
 
         if not separator or key not in KEYS | OPTIONAL_KEYS or key in settings:
@@ -140,12 +154,6 @@ def settings_problems(settings):
         except DeploymentError as error:
             problems.append((key, str(error)))
 
-    if "SHAKEMAP_RUNTIME_ROOT" in settings:
-        try:
-            service_runtime(settings)
-        except DeploymentError as error:
-            problems.append(("SHAKEMAP_RUNTIME_ROOT", str(error)))
-
     alert_path = settings.get("PYFINDER_ALERT_CONFIG")
     if alert_path:
         path = Path(alert_path)
@@ -177,9 +185,6 @@ def settings_problems(settings):
             timeout = math.nan
         if not math.isfinite(timeout) or timeout <= 0:
             problems.append((key, "use a positive finite number"))
-    key = "PYFINDER_SHAKEMAP_INPUT_DIRECTORY"
-    if key in settings and settings[key] != INPUT_TARGET:
-        problems.append((key, "retain the documented canonical container input path"))
 
     # URLs are checked even when integration is disabled. Their contents never
     # enter diagnostics because malformed values may contain credentials.
@@ -207,6 +212,7 @@ def load_settings(path):
     if problems:
         key, reason = problems[0]
         raise DeploymentError(f"{key}: {reason}")
+    service_runtime()
     return settings
 
 
@@ -214,24 +220,13 @@ def component_root(settings, component):
     return Path(settings[f"{component.upper()}_REPOSITORY"])
 
 
-def service_runtime(settings):
-    """Require the approved common parent without adopting another data tree.
-
-    Both canonical containers mount this parent at /home/sysop/runtime. Keeping
-    the host identity equal is what makes the existing caller input path refer
-    to the service's actual files; no additional input bind is necessary.
-    """
-    runtime = absolute_directory(settings["SHAKEMAP_RUNTIME_ROOT"], "SHAKEMAP_RUNTIME_ROOT")
-    if runtime != PYFINDER_RUNTIME:
-        raise DeploymentError(
-            "SHAKEMAP_RUNTIME_ROOT: use this deployment repository's canonical runtime; "
-            "external service storage is not supported and no data was moved"
-        )
-    return runtime
+def service_runtime():
+    """Require the shared host directory created by make setup, without following aliases."""
+    return absolute_directory(str(PYFINDER_RUNTIME), "pyfinder-deploy/runtime")
 
 
 def service_arguments(settings):
-    return ["--runtime-root", str(service_runtime(settings)),
+    return ["--runtime-root", str(service_runtime()),
             "--port", settings["SHAKEMAP_PORT"],
             "--max-concurrent", settings["SHAKEMAP_MAX_CONCURRENT"]]
 
@@ -243,7 +238,9 @@ def environment(settings):
     # The warning belongs to settings consumption. Never pass the ignored
     # value into a component process or a newly created caller container.
     result.pop("PYFINDER_SHAKEMAP_CONFIGURATION", None)
-    for key in APPLICATION_KEYS:
+    result.pop("SHAKEMAP_RUNTIME_ROOT", None)
+    result[INPUT_KEY] = INPUT_TARGET
+    for key in CONFIGURED_APPLICATION_KEYS:
         result[key] = settings[key]
     result.pop("PYFINDER_SHAKEMAP_INPUT_HOST_DIRECTORY", None)
     result.pop("PYFINDER_ALERT_CONFIG", None)
@@ -335,7 +332,7 @@ def setup(destination=None):
 
     print(f"PyFinder directories prepared at {PYFINDER_RUNTIME / 'pyfinder'}. Ownership is unchanged.")
     print(
-        f"For a new installation, fill in the three paths and ShakeMap URL in {destination}. "
+        f"For a new installation, fill in the two repository paths and ShakeMap URL in {destination}. "
         "Leave PYFINDER_SHAKEMAP_ENABLED=false until the live startup step in README.md."
     )
 
@@ -376,15 +373,16 @@ def container_problems(settings, component, image, container):
         problems.append("runtime mounts do not match reviewed settings")
     if component == "pyfinder":
         actual = dict(item.split("=", 1) for item in container.get("Config", {}).get("Env", []) if "=" in item)
+        expected_env = environment(settings)
         for key in (*APPLICATION_KEYS, *OPTIONAL_KEYS):
-            if actual.get(key) != settings.get(key):
+            if actual.get(key) != expected_env.get(key):
                 problems.append(f"{key} differs")
     return problems
 
 
 def preflight(settings):
     """Inspect wiring only; do not run native verification or start processes."""
-    runtime = service_runtime(settings)
+    runtime = service_runtime()
     absolute_directory(str(runtime / "shakemap/data/inputs"), "Shared ShakeMap inputs")
     for name in ("state", "logs", "runs", "playbacks"):
         absolute_directory(str(PYFINDER_RUNTIME / "pyfinder" / name), "PyFinder runtime")
@@ -552,7 +550,7 @@ def dispatch(args):
         if component != "shakemap" or args.data_action is None:
             raise DeploymentError("Data operations require --component shakemap and an explicit --data-action")
         helper(settings, component, "manage-shakemap-data.sh",
-               [args.data_action, "--runtime", str(service_runtime(settings))])
+               [args.data_action, "--runtime", str(service_runtime())])
         if args.data_action in {"provision", "validate"}:
             progress(
                 "Both global grids passed validation. For a new installation, "
@@ -587,7 +585,7 @@ def dispatch(args):
                     "Set PYFINDER_SHAKEMAP_URL and complete the checks in README.md "
                     "before you enable live processing with PYFINDER_SHAKEMAP_ENABLED=true."
                 )
-            absolute_directory(str(service_runtime(settings) / "shakemap/data/inputs"), "Shared ShakeMap inputs")
+            absolute_directory(str(service_runtime() / "shakemap/data/inputs"), "Shared ShakeMap inputs")
             # The common parent bind already exposes these inputs to the caller.
             # Its component helper retains ownership of image/env compatibility
             # and lifecycle; do not require an invented second mount interface.

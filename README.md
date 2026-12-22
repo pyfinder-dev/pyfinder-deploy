@@ -18,9 +18,9 @@ The containers supply PyFinder, ParamWS, FinDer
 and ShakeMap. Building PyFinder requires access to `ghcr.io/sceylan/finder-base:gmt5`.
 
 **Choose a workspace with room for the data and results.** Keep all three
-repositories together. Both containers share `pyfinder-deploy/runtime`.
-You can choose the workspace location, but the deployment requires this exact
-subdirectory. An alternate runtime path or a symbolic link won't work.
+repositories together. Both containers automatically share the same host
+folder, `pyfinder-deploy/runtime/`. Keep this folder inside the deployment
+checkout. A symbolic link won't work.
 
 ### Get the three repositories
 
@@ -71,7 +71,8 @@ python -m pip install -e ../shakemap-docker
 ```
 
 After installation succeeds, run setup. It creates `deployment.env` from the
-template and prepares the PyFinder runtime folders. It preserves existing files.
+template and prepares `runtime/` and the PyFinder folders inside it.
+It preserves existing files.
 
 ```sh
 make setup
@@ -82,7 +83,7 @@ make setup
 
 ## 2. Set paths and the ShakeMap address
 
-Open `deployment.env` and fill in **only the four settings below**. For each path,
+Open `deployment.env` and fill in **only the three settings below**. For each path,
 run the command in the table and paste its output after the `=` sign.
 Use literal values without quotes or variables such as `$HOME`.
 
@@ -90,7 +91,6 @@ Use literal values without quotes or variables such as `$HOME`.
 | --- | --- |
 | `PYFINDER_REPOSITORY` | `(cd ../pyfinder && pwd -P)` |
 | `SHAKEMAP_REPOSITORY` | `(cd ../shakemap-docker && pwd -P)` |
-| `SHAKEMAP_RUNTIME_ROOT` | `(cd runtime && pwd -P)` confirms the required shared directory |
 | `PYFINDER_SHAKEMAP_URL` | Choose the address below using your `SHAKEMAP_PORT` (default `9010`) |
 
 ### Choose the address PyFinder can reach
@@ -115,8 +115,8 @@ the Docker host can use `localhost` with the published port.
 ### Before you save
 
 Keep the other defaults for a first installation. The template already sets
-`PYFINDER_SHAKEMAP_ENABLED=false` for the checks in step 4, supplies the shared
-input path and disables email with `PYFINDER_ALERT_CONFIG=`.
+`PYFINDER_SHAKEMAP_ENABLED=false` for the checks in step 4 and disables
+email with `PYFINDER_ALERT_CONFIG=`.
 
 > **Reusing a calculation ID replaces the previous results by default.**
 > To archive earlier results or enable notifications, see the

@@ -48,10 +48,9 @@ class CheckTests(unittest.TestCase):
         self.config = self.root / "deployment.env"
         self.settings = {
             "PYFINDER_REPOSITORY": str(self.caller), "SHAKEMAP_REPOSITORY": str(self.service),
-            "SHAKEMAP_RUNTIME_ROOT": str(self.runtime), "SHAKEMAP_PORT": "9010",
+            "SHAKEMAP_PORT": "9010",
             "SHAKEMAP_MAX_CONCURRENT": "10", "PYFINDER_SHAKEMAP_ENABLED": "true",
             "PYFINDER_SHAKEMAP_URL": "http://service.invalid:9010",
-            "PYFINDER_SHAKEMAP_INPUT_DIRECTORY": deployment.INPUT_TARGET,
             "PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS": "30",
             "PYFINDER_SHAKEMAP_OVERWRITE": "true", "PYFINDER_ALERT_CONFIG": "",
         }
@@ -98,9 +97,10 @@ class CheckTests(unittest.TestCase):
             mounts += [{"Type": "bind", "Source": str(self.runtime / "shakemap/data" / item),
                         "Destination": f"/home/sysop/runtime/shakemap/data/{item}", "RW": False}
                        for item in ("global", "regional", "test")]
+        environment = self.settings | {"PYFINDER_SHAKEMAP_INPUT_DIRECTORY": deployment.INPUT_TARGET}
         return {"Image": "pyfinder:dev" if component == "pyfinder" else "shakemap-docker:latest",
                 "State": {"Running": True}, "Mounts": mounts,
-                "Config": {"Env": [f"{key}={value}" for key, value in self.settings.items()
+                "Config": {"Env": [f"{key}={value}" for key, value in environment.items()
                                    if key in deployment.APPLICATION_KEYS or key == "PYFINDER_ALERT_CONFIG"]}}
 
     def get_json(self, url):
@@ -131,7 +131,7 @@ class CheckTests(unittest.TestCase):
         report = self.report()
         self.assertEqual(report["status"], "blocked")
         missing = {item.get("key") for item in report["findings"] if item["check"] == "setting"}
-        self.assertTrue({"PYFINDER_REPOSITORY", "SHAKEMAP_RUNTIME_ROOT"}.issubset(missing))
+        self.assertTrue({"PYFINDER_REPOSITORY", "SHAKEMAP_REPOSITORY"}.issubset(missing))
         self.assertEqual(len([item for item in report["findings"] if item["check"] == "container"]), 2)
         self.assertEqual(set(report["configurations"]), {"global"})
         self.caller_check.assert_not_called()
@@ -140,9 +140,9 @@ class CheckTests(unittest.TestCase):
         with patch.object(Path, "resolve", side_effect=PermissionError("private-filesystem-detail")):
             report = self.report()
         self.assertEqual(report["status"], "blocked")
-        path_errors = [item for item in report["findings"] if item["check"] == "setting"]
-        self.assertEqual({item["key"] for item in path_errors},
-                         {"PYFINDER_REPOSITORY", "SHAKEMAP_REPOSITORY", "SHAKEMAP_RUNTIME_ROOT"})
+        path_errors = [item for item in report["findings"] if item["check"] in {"setting", "runtime"}]
+        self.assertEqual({item.get("key", item["check"]) for item in path_errors},
+                         {"PYFINDER_REPOSITORY", "SHAKEMAP_REPOSITORY", "runtime"})
         self.assertTrue(all("PermissionError" in item["reason"] for item in path_errors))
         self.assertNotIn("private-filesystem-detail", json.dumps(report))
 

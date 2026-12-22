@@ -140,6 +140,16 @@ def build_report(deployment, config_path):
             key=key,
         )
 
+    # The shared directory comes from the deployment checkout, so a missing
+    # or redirected directory is a filesystem problem, not an editable setting.
+    try:
+        deployment.service_runtime()
+    except deployment.DeploymentError as error:
+        invalid.add("runtime")
+        add("deployment", "runtime", "blocked", str(error),
+            "Inspect runtime/ in this checkout. Run make setup for a new installation.",
+            resolved_path=str(deployment.PYFINDER_RUNTIME))
+
     # A failed Docker connection is not proof that either canonical container
     # or image is absent. Settings and service diagnostics still continue.
     caller_running = None

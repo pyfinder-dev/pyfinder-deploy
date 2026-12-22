@@ -2,8 +2,8 @@
 
 Run these checks from `pyfinder-deploy` with the workspace environment active.
 In a new terminal, run `source ../.venv/bin/activate` from that directory.
-Both containers use this checkout's `runtime/` as `/home/sysop/runtime`.
-Keep `SHAKEMAP_RUNTIME_ROOT` set to the resolved host path of that directory.
+The deployment tools automatically use `pyfinder-deploy/runtime/` for both
+containers.
 
 ## Verification layers and order
 

@@ -222,7 +222,7 @@ def cleanup_marker(path, nonce):
 def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome="SUCCESS"):
     """Run one disposable canonical caller; retain evidence outside the runtime."""
     deployment.progress("Checking settings, shared inputs and availability of the pyfinder-docker name")
-    runtime = deployment.service_runtime(settings)
+    runtime = deployment.service_runtime()
     if (fixture is None) != (event_id is None):
         raise deployment.DeploymentError("Calculation fixture and event ID must be supplied together")
     if fixture is not None:
