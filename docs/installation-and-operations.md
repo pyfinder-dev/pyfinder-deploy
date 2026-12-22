@@ -169,8 +169,7 @@ The sender address also serves as the login.
   "security": "starttls",
   "from": "alerts@example.org",
   "password": "replace-in-the-private-file",
-  "to": ["operator@example.org"],
-  "subject": "PyFinder event alert"
+  "to": ["operator@example.org"]
 }
 ```
 
@@ -186,11 +185,30 @@ PYFINDER_ALERT_CONFIG=/home/sysop/runtime/pyfinder/alerts.json
   audiences, replace the `"to"` entry with an `"alert_lists"` array. Each entry
   needs a unique `name`, a list of `recipients`, a list of `outcomes` and a list
   of `required_attachments`. Outcomes also support `INTERRUPTED` and `UNKNOWN`.
-  Use an empty attachment list if all files are optional. A missing required
-  file blocks delivery.
+  Use an empty attachment list if all files are optional. To require the
+  FinDer rupture or intensity map, use `finder_rupture_list_0` or `intensity.jpg`
+  without the email filename prefix. A missing required file blocks delivery.
 - Check recipients and the server before starting. Invalid configuration can
   prevent startup. Deployment checks send no test mail. Confirm a real report
   reached its intended recipient before relying on delivery.
+
+PyFinder builds the subject from the EMSC announcement saved for each update,
+for example `pyFinder 20260816_0000360 5.5 FLORES REGION, INDONESIA`.
+It ignores any fixed `subject` in an older configuration.
+
+Each message separates the FinDer solution, authoritative earthquake parameters
+and service summary. The summary shows one row per data provider and a separate
+row for the local ShakeMap calculation. Counts are taken before merging.
+The Note shows free space on the host volume containing `runtime/` when
+PyFinder prepares the email. If the reading fails, PyFinder shows **N/A**
+and continues with delivery.
+The calculation report is attached along with available FinDer inputs and
+outputs and the ShakeMap intensity map.
+
+**Upgrading an existing mailing list?** Remove any requirements for
+`event.xml`, `event_dat.xml`, `rupture.json`, `product-manifest.json`,
+`service.log`, `shake.log`, `provenance.json` or `observation.json`.
+These files stay on the server. Requiring any of them blocks delivery.
 
 **Inspect continuous delivery** with PyFinder running. This command sends no mail.
 
