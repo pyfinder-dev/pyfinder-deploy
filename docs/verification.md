@@ -20,7 +20,6 @@ of PyFinder or ParamWS.
 | When | Check | What you learn |
 | --- | --- | --- |
 | After [preparing global data](data-preparation.md) | `make finalize COMPONENT=shakemap` | Can ShakeMap run inside Docker and produce results for the supplied global test earthquake? Success leaves the service running. |
-| For each region you plan to use | [Check a regional calculation](#check-a-regional-calculation) | Can your profile produce the required files for a representative event? |
 | Before live startup | [Check the PyFinder image](#check-the-pyfinder-image) | Can the installed software load and prepare inputs offline? |
 | With ShakeMap running | [Check the ShakeMap connection](#check-the-shakemap-connection) | Can PyFinder reach ShakeMap and share input files? |
 | Before starting or resuming PyFinder | [Review `make check`](#before-activation) | Which settings, files or queued tasks need attention? |
@@ -29,6 +28,8 @@ of PyFinder or ParamWS.
 Skip the [synthetic calculation](#optional-synthetic-native-calculation) and
 [developer tests](#optional-developer-host-tests) for ordinary installation.
 Successful finalization already starts and tests ShakeMap.
+For regional results, [test each ShakeMap profile you intend to use](#check-a-regional-calculation)
+separately with a representative event.
 
 ## Before activation
 
@@ -51,18 +52,22 @@ PyFinder is still stopped. You can skip the two temporary checks for this restar
 > as a problem. Review each finding before continuing. Starting PyFinder just
 > to clear the report can trigger overdue work.
 
+On a fresh installation, PyFinder creates an empty queue at startup and the
+default `PYFINDER_ALERT_CONFIG=` disables email. Neither needs setup. Review
+queue or mail settings only if the report flags them or you want to enable mail.
+
 | Finding | What to do |
 | --- | --- |
 | PyFinder absent for installation or stopped for restart | Expected at this step. Check for other problems, especially a stale image or incorrect mounts. |
 | PyFinder source settings blocked | Read the detailed reason. Only disabled integration is expected during the temporary checks. Correct other settings errors first. |
 | ShakeMap unavailable, invalid global data, failed image check or failed connection | Fix the reported problem and repeat the affected check before startup. |
-| Missing or unverified regional files or models | You can finish global setup. [Prepare the regional files](data-preparation.md#regional-file-checklist) and test each profile before relying on its results. |
+| Missing or unverified regional files or models | You can finish global setup. Use the [profile findings](data-preparation.md#check-what-shakemap-already-has) to identify any gaps and test the regions you plan to use. |
 | Overdue pending work | PyFinder resumes it at startup. Decide whether it should run. Preserve the queue while reviewing it. |
 | Queue state unknown | Check for an active process or unfinished database writes. Resolve the uncertainty before resuming. |
 | Email delivery unverified | [Review the email settings](installation-and-operations.md#overwrite-and-email-settings) and verify delivery separately, or set `PYFINDER_ALERT_CONFIG=` to disable mail. |
 | Obsolete `PYFINDER_SHAKEMAP_CONFIGURATION` | PyFinder ignores this setting. You can remove it at your convenience. |
 
-After the checks and decisions above, follow the [live startup instructions](../README.md#7-start-and-operate-pyfinder).
+Once you've addressed the applicable findings, follow the [live startup instructions](../README.md#5-start-and-operate-pyfinder).
 
 ## Check the PyFinder image
 
@@ -74,23 +79,23 @@ provider request or email delivery takes place.
 make verify-image
 ```
 
-Look for `Installed image verification passed`. Save the image ID and the
-`PYFINDER_IMAGE_RESULT` line. The check covers the Python and base image versions,
-package locations, runtime user, logging and preparation of FinDer inputs.
+Look for `Installed image verification passed`. The check covers the Python
+and base image versions, package locations, runtime user, logging and
+preparation of FinDer inputs.
 
-Compare `paramws_commit` in that result with the version you intend to deploy.
-A build can reuse a cached dependency. If you need a newer version, follow the
+If you're checking a specific dependency release, record the image ID and
+compare `paramws_commit` in `PYFINDER_IMAGE_RESULT` with the revision you
+intend to deploy. A build can reuse a cached dependency. For a newer version,
+follow the
 [dependency refresh procedure](installation-and-operations.md#upgrade-the-caller)
 and verify the fix separately.
 
 ## Check the ShakeMap connection
 
-Set `PYFINDER_SHAKEMAP_URL` in `deployment.env` to the
-[address PyFinder can reach](installation-and-operations.md#choose-the-shakemap-url).
-Keep integration disabled and ShakeMap running. The check uses a temporary
-PyFinder container with the same user (`1000:1000`) and shared storage as the
-live application. A successful request from the host alone cannot confirm this
-connection.
+Keep integration disabled and ShakeMap running. A temporary PyFinder container
+tests the [address configured in step 2](installation-and-operations.md#choose-the-shakemap-url).
+It uses the same user (`1000:1000`) and shared storage as the live application.
+A successful request from the host alone cannot confirm this connection.
 
 Choose a **new report folder** outside `runtime/`. Its parent must already exist
 and use an absolute path with all symbolic links resolved. The example uses
@@ -106,9 +111,9 @@ files in `runtime/shakemap/data/inputs/` to confirm the host and container can
 read each other's files, then removes its files and temporary container.
 It does not start monitoring, run FinDer, submit a calculation or send mail.
 
-- **Success.** Look for `Finite installed caller checks passed` and
-  `"passed": true` in the report folder's `summary.json`. Check
-  `result.missing_configurations` for any profiles missing from ShakeMap.
+- **Success.** When the terminal prints `Finite installed caller checks passed`,
+  continue to [`make check`](#interpret-make-check). For details, the report
+  folder's `summary.json` lists any missing profiles in `result.missing_configurations`.
 - **Failure.** Read the terminal error and any available `summary.json`,
   `stdout.log` and `stderr.log`. Early failures can occur before a folder is
   created. Fix the reported issue and retry with a new folder name.
@@ -179,21 +184,50 @@ This check starts no containers and runs no earthquake calculations.
 
 ## Check a regional calculation
 
-Use the [regional test instructions](../README.md#5-install-and-test-your-shakemap-profiles)
-to submit representative files with your selected profile. Keep the calculation
-ID and the returned `internal_sequence`. The sequence identifies this attempt
-even if someone later reuses the ID.
+Use this test when you need results for a particular ShakeMap region. It is
+separate from the global installation test. ShakeMap must be running, but
+PyFinder can stay stopped.
+
+### Check for missing files and models
+
+If `make check` shows `USABLE` for this profile or a direct profile check
+returned `NO_KNOWN_BLOCKERS`, use that result while the image, settings and
+data remain unchanged. Otherwise, [check the profile and resolve any findings](data-preparation.md#check-what-shakemap-already-has).
+These checks cannot establish that an actual calculation will succeed.
+
+### Run one representative calculation
+
+- Replace `my_shakemap` with the name of the profile you just checked.
+- The commands use `http://localhost:9010` on the host. For a different
+  address, add `--url http://127.0.0.1:19010` immediately after `shake-in-docker`
+  in each command, using your actual host and port.
+- Choose an unused calculation ID. The name `regional-test-001` is an example.
+  Set `TEST_ID` once and keep the same terminal open for all three commands.
+- Use `event.xml` and `event_dat.xml` from the same representative ShakeMap
+  input set. For a previous event, look in `runtime/shakemap/data/inputs/<id>/`
+  and confirm the files still match that event. Supply their absolute **host**
+  paths. Add another `--file` for each extra input, such as a rupture file.
+- Keep `--overwrite false` to archive an earlier calculation if an ID is reused.
+  The default `true` discards it.
+
+```sh
+TEST_ID=regional-test-001
+shake-in-docker submit "$TEST_ID" --configuration my_shakemap --overwrite false \
+  --file /absolute/path/event.xml --file /absolute/path/event_dat.xml
+```
+
+Save the returned `internal_sequence`. This number identifies your attempt
+even if someone later reuses the ID. In a new terminal, set `TEST_ID` again
+to your chosen ID.
 
 > **If a response is lost, check the original job before submitting again.**
 > A timeout does not cancel an accepted calculation.
 
-The examples use the default local service on port 9010. For another address,
-add `--url http://127.0.0.1:19010` immediately after `shake-in-docker`, replacing
-the example URL with your host address and published port. Keep the same
-`TEST_ID` as in the submission. In a new terminal, run
-`TEST_ID=regional-test-001` with your actual ID in place of `regional-test-001`.
-
 ### Find the accepted job
+
+> **Reading long reports** — The client prints JSON on one line. For a more
+> readable view, append `| python -m json.tool` to a `check`, `status` or
+> `products` command. Read the status in the report itself.
 
 ```sh
 shake-in-docker status "$TEST_ID"
@@ -332,7 +366,7 @@ make verify-native
 
 Look for `All three verification sections passed.` If the service stops or
 becomes unavailable, [inspect the logs](installation-and-operations.md#logs-and-troubleshooting),
-correct the reported error and repeat the [finalization step](../README.md#4-build-the-images-prepare-global-data-and-start-shakemap).
+correct the reported error and repeat the [finalization step](../README.md#start-shakemap-and-run-the-global-test).
 
 ## Evidence limits
 

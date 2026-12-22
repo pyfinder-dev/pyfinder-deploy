@@ -7,12 +7,32 @@ DATA_ACTION ?=
 export COMPONENT DATA_ACTION EVIDENCE
 
 help:
-	@echo 'Installation: setup -> edit deployment.env -> build both images -> inspect/provision/validate data -> finalize COMPONENT=shakemap.'
-	@echo 'Before caller activation: verify-image, verify-caller EVIDENCE=/fresh/absolute/path; review queue/settings, then explicitly enable/start caller and verify. See README.md.'
-	@echo 'Read-only: check (accumulated diagnostics), status (container state), verify (strict running wiring).'
-	@echo 'Explicit checks: verify-image (offline temporary caller), verify-native (ShakeMap calculations/readiness changes), verify-caller EVIDENCE=... (temporary caller/network probe).'
-	@echo 'Changes: setup, build COMPONENT=..., data COMPONENT=shakemap DATA_ACTION=..., finalize COMPONENT=shakemap, start/stop COMPONENT=..., reset (scheduler rows only)'
-	@echo 'Optional developer host tests: test (extra dependencies; see docs/verification.md). Component helpers retain ownership of their workflows.'
+	@echo 'First installation'
+	@echo '  1. Install the host tools as shown in README.md and run make setup.'
+	@echo '  2. Fill in the four required settings in deployment.env. Keep integration disabled.'
+	@echo '  3. Run make build COMPONENT=pyfinder and make build COMPONENT=shakemap.'
+	@echo '     Run make data COMPONENT=shakemap DATA_ACTION=provision for the global grids'
+	@echo '     or import local copies as shown in docs/data-preparation.md.'
+	@echo '     Run make finalize COMPONENT=shakemap to start and test ShakeMap.'
+	@echo '  4. Run make verify-image before creating the PyFinder container.'
+	@echo '     Use a new report folder name for the connection check.'
+	@echo '     make verify-caller EVIDENCE="$$(cd .. && pwd -P)/probe-001"'
+	@echo '     Run make check. Expect BLOCKED and a nonzero exit because PyFinder is absent'
+	@echo '     and integration is disabled. Investigate any other findings.'
+	@echo '     See docs/verification.md for required fixes and optional regional checks.'
+	@echo '  5. Set PYFINDER_SHAKEMAP_ENABLED=true when ready for live processing.'
+	@echo '     Run make start COMPONENT=pyfinder, then make verify.'
+	@echo ''
+	@echo 'Other commands'
+	@echo '  make status shows container state. See README.md for safe stop and restart.'
+	@echo '  make data COMPONENT=shakemap DATA_ACTION=inspect shows grid locations and status.'
+	@echo '  make data COMPONENT=shakemap DATA_ACTION=validate checks manually placed grids.'
+	@echo '  make data COMPONENT=shakemap DATA_ACTION=stage prepares replacement grids.'
+	@echo '  Review them before finalizing again. See docs/data-preparation.md.'
+	@echo '  make test and make verify-native need extra dependencies. See docs/verification.md.'
+	@echo '  Finalization and make verify-native replace results for shakemap-docker-verification'
+	@echo '  and can stop ShakeMap on failure.'
+	@echo '  make reset permanently deletes all scheduler rows. See docs/installation-and-operations.md.'
 
 setup:
 	./scripts/setup-deployment.sh

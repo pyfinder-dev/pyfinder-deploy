@@ -1,4 +1,4 @@
-"""Small host-side deployment helpers; scientific workflows stay in their owners."""
+"""Manage the PyFinder and ShakeMap deployment from the host."""
 
 from __future__ import annotations
 
@@ -333,10 +333,10 @@ def setup(destination=None):
             "Existing files were preserved; inspect any partially created setup files"
         ) from exc
 
-    print(f"PyFinder directories prepared at {PYFINDER_RUNTIME / 'pyfinder'}; no ownership was changed.")
+    print(f"PyFinder directories prepared at {PYFINDER_RUNTIME / 'pyfinder'}. Ownership is unchanged.")
     print(
-        f"Next: review the required paths and service URL in {destination}; "
-        "keep integration disabled until preactivation checks pass."
+        f"For a new installation, fill in the three paths and ShakeMap URL in {destination}. "
+        "Leave PYFINDER_SHAKEMAP_ENABLED=false until the live startup step in README.md."
     )
 
 
@@ -416,7 +416,10 @@ def preflight(settings):
             raise DeploymentError(f"{container_name}: {problems[0]}; no container was changed")
         print(f"{container_name}: inspected image identity and runtime mounts.")
 
-    print("Host preflight passed. Caller-network reachability, UID write access, installed adapter modules, and native/regional execution remain separate checks.")
+    print(
+        "Host preflight passed. This checks running containers and settings. "
+        "It does not test PyFinder connectivity, write access, installed modules or calculations."
+    )
 
 
 
@@ -533,64 +536,63 @@ def dispatch(args):
             helper(settings, component, "build-shakemap-docker.sh")
         else:
             root = component_root(settings, component)
-            progress(f"Building pyfinder:dev from {root}; this uses Docker's existing build cache")
+            progress(f"Building pyfinder:dev from {root} using the Docker build cache")
             run(["docker", "build", "--platform", "linux/amd64", "--tag", "pyfinder:dev", str(root)], cwd=root)
         if component == "shakemap":
             progress(
-                "Next: make data COMPONENT=shakemap DATA_ACTION=inspect; "
-                "review the required assets before provisioning or finalizing"
+                "For a new installation, run make data COMPONENT=shakemap DATA_ACTION=provision "
+                "or import local grids as shown in docs/data-preparation.md."
             )
         else:
             progress(
-                "Next: keep integration disabled and the canonical caller absent for make verify-image; "
-                "see docs/installation-and-operations.md for deliberate dependency refresh"
+                "For a new installation, build ShakeMap with make build COMPONENT=shakemap. "
+                "For a PyFinder upgrade, follow docs/installation-and-operations.md."
             )
     elif args.action == "data":
         if component != "shakemap" or args.data_action is None:
             raise DeploymentError("Data operations require --component shakemap and an explicit --data-action")
         helper(settings, component, "manage-shakemap-data.sh",
                [args.data_action, "--runtime", str(service_runtime(settings))])
-        if args.data_action == "validate":
+        if args.data_action in {"provision", "validate"}:
             progress(
-                "Next: make finalize COMPONENT=shakemap performs installation verification "
-                "and leaves the ready service running"
+                "Both global grids passed validation. For a new installation, "
+                "run make finalize COMPONENT=shakemap to start and test ShakeMap."
             )
         elif args.data_action == "stage":
             progress(
-                "Next: review the staged replacements using the component data guide; "
-                "active assets were not replaced"
+                "Active grids are unchanged. Finalization will replace them with staged copies. "
+                "Review the replacements first. See docs/data-preparation.md."
             )
         else:
             progress(
-                "Next: review the asset report, provision missing assets if intended, then "
-                "make data COMPONENT=shakemap DATA_ACTION=validate before finalization"
+                "Use make data COMPONENT=shakemap DATA_ACTION=provision to download missing grids "
+                "or follow docs/data-preparation.md to import local copies. "
+                "Use make data COMPONENT=shakemap DATA_ACTION=validate to check manually placed grids."
             )
     elif args.action == "finalize":
         if component != "shakemap":
             raise DeploymentError("Finalization belongs to ShakeMap; use --component shakemap")
         helper(settings, component, "finalize-shakemap.sh", service_arguments(settings))
         progress(
-            "Next: the ready ShakeMap service is already running; complete the applicable "
-            "preactivation checks in docs/verification.md before caller activation"
+            "ShakeMap is running. For a new installation, keep PYFINDER_SHAKEMAP_ENABLED=false "
+            "and run make verify-image before creating the PyFinder container."
         )
     elif args.action == "start":
         if component == "shakemap":
             helper(settings, component, "start-shakemap-docker.sh", service_arguments(settings))
+            progress("Before resuming PyFinder, run make check while PyFinder is stopped.")
         else:
             if settings["PYFINDER_SHAKEMAP_ENABLED"] != "true" or not settings["PYFINDER_SHAKEMAP_URL"]:
                 raise DeploymentError(
-                    "Complete preactivation image/probe checks and review queue/settings, "
-                    "then enable the explicit ShakeMap integration settings before continuous deployment startup"
+                    "Set PYFINDER_SHAKEMAP_URL and complete the checks in README.md "
+                    "before you enable live processing with PYFINDER_SHAKEMAP_ENABLED=true."
                 )
             absolute_directory(str(service_runtime(settings) / "shakemap/data/inputs"), "Shared ShakeMap inputs")
             # The common parent bind already exposes these inputs to the caller.
             # Its component helper retains ownership of image/env compatibility
             # and lifecycle; do not require an invented second mount interface.
             helper(settings, component, "pyfinder", ["continuous"])
-        progress(
-            "Next: make check reports current prerequisites; make verify checks wiring "
-            "once both canonical containers are running"
-        )
+            progress("Once both containers are running, run make verify.")
     elif args.action == "stop":
         if component == "pyfinder":
             helper(settings, component, "pyfinder", ["stop"])
@@ -599,10 +601,7 @@ def dispatch(args):
     elif args.action == "status":
         run(["docker", "container", "ls", "--all", "--filter", "name=^/(pyfinder-docker|shakemap-docker)$",
              "--format", "{{.Names}}\t{{.Status}}\t{{.Image}}"], cwd=ROOT)
-        print(
-            "Next: make check explains missing prerequisites without changing containers. "
-            "Use make verify for strict wiring checks once both containers are running."
-        )
+        print("Use make check for diagnostics or make verify to check both running containers.")
     elif args.action == "verify":
         if not args.live:
             preflight(settings)
@@ -611,8 +610,9 @@ def dispatch(args):
         elif component == "pyfinder":
             helper(settings, component, "verify-pyfinder-image.sh")
             progress(
-                "Next: with ShakeMap ready, keep integration disabled and the caller absent for "
-                "make verify-caller EVIDENCE=/fresh/absolute/path; see docs/verification.md"
+                "With ShakeMap running, keep integration disabled and the PyFinder container absent. "
+                "Use a new report folder name each time.\n"
+                'make verify-caller EVIDENCE="$(cd .. && pwd -P)/probe-001"'
             )
         else:
             raise DeploymentError("Explicit --live verification requires --component pyfinder or shakemap")
@@ -622,18 +622,21 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "check accumulates read-only diagnostics for incomplete installations; "
-            "verify requires both existing containers and checks wiring read-only. "
-            "verify --live --component pyfinder creates an offline temporary caller; "
-            "verify --live --component shakemap runs native verification and can "
-            "change readiness or stop the service. Prefer make verify-image or "
-            "make verify-native for these explicit workflows."
+            "Use make check for read-only diagnostics and make verify to check both running containers. "
+            "verify --live --component pyfinder (make verify-image) uses an offline temporary container. "
+            "verify --live --component shakemap (make verify-native) runs a calculation, replaces "
+            "previous test results and can stop the service on failure."
         ),
     )
     parser.add_argument("action", choices=("setup", "build", "data", "finalize", "start", "stop", "status", "check", "verify", "reset"))
     parser.add_argument("--config", type=Path, default=ROOT / "deployment.env")
     parser.add_argument("--component", choices=("pyfinder", "shakemap"))
-    parser.add_argument("--data-action", choices=("inspect", "validate", "provision", "stage"))
+    parser.add_argument(
+        "--data-action", choices=("inspect", "validate", "provision", "stage"),
+        help="Use provision to download missing grids and check both files. Use inspect to list "
+             "files, validate to check existing grids or stage to prepare replacements "
+             "for the next finalization. See docs/data-preparation.md for local imports.",
+    )
     parser.add_argument("--live", action="store_true",
                         help="Run the selected component verifier with the side effects described below")
     parser.add_argument("--json", action="store_true",

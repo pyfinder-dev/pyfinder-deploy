@@ -4,7 +4,7 @@
 FinDer. It sends the selected solution to **ShakeMap**, which calculates maps
 and saves the results. Each runs in its own Docker container.
 
-- **First installation** — follow steps 1–7. Live processing starts only in step 7.
+- **First installation** — follow steps 1–5. Live processing starts only in step 5.
 - **Already installed** — [stop or restart](#stop-and-restart) or
   [upgrade PyFinder](#upgrade-the-caller).
 - **Preparing files** — see [data preparation](docs/data-preparation.md) for
@@ -12,8 +12,9 @@ and saves the results. Each runs in its own Docker container.
 
 ## 1. Prepare your workspace and host tools
 
-You need Docker running, Bash, Make, Git and Python 3.11 or newer. The host
-runs the management commands. The containers supply PyFinder, ParamWS, FinDer
+You need Docker running, Bash, Make, Git and Python 3.11 or newer. Run these
+commands on the machine running Docker Desktop or Docker Engine.
+The containers supply PyFinder, ParamWS, FinDer
 and ShakeMap. Building PyFinder requires access to `ghcr.io/sceylan/finder-base:gmt5`.
 
 **Choose a workspace with room for the data and results.** Keep all three
@@ -39,7 +40,8 @@ git clone https://github.com/pyfinder-dev/pyfinder-deploy.git
 ### Prepare Python
 
 The PyFinder connection check expects `.venv` alongside the three repositories.
-**If it already exists, skip to activation.** Otherwise check your Python version.
+**If you already have this environment, skip to activation.** Otherwise check
+your Python version before creating it.
 
 ```sh
 python3 --version
@@ -56,20 +58,20 @@ Activate the environment from the common parent directory.
 
 ```sh
 source .venv/bin/activate
-command -v python
-python --version
 ```
 
-Check that the path points inside `.venv` and the version is at least 3.11.
-Then install the ShakeMap management tools, including `shake-in-docker`.
+If you're reusing an environment, check that `command -v python` points inside
+`.venv` and `python --version` reports at least 3.11.
+
+Install the ShakeMap management tools, including `shake-in-docker`.
 
 ```sh
 cd pyfinder-deploy
 python -m pip install -e ../shakemap-docker
 ```
 
-After installation succeeds, create the missing runtime directories and
-`deployment.env`. Setup preserves existing files.
+After installation succeeds, run setup. It creates `deployment.env` from the
+template and prepares the PyFinder runtime folders. It preserves existing files.
 
 ```sh
 make setup
@@ -80,7 +82,7 @@ make setup
 
 ## 2. Set paths and the ShakeMap address
 
-Open `deployment.env` and fill in the four blank settings. For each path,
+Open `deployment.env` and fill in **only the four settings below**. For each path,
 run the command in the table and paste its output after the `=` sign.
 Use literal values without quotes or variables such as `$HOME`.
 
@@ -104,71 +106,27 @@ Use literal values without quotes or variables such as `$HOME`.
 
   If it prints `172.17.0.1`, enter `PYFINDER_SHAKEMAP_URL=http://172.17.0.1:9010`.
   Use your actual address and port.
-- **Rootless, custom or remote Docker** — follow the
+- **Rootless Docker or custom networking** — follow the
   [networking guide](docs/installation-and-operations.md#choose-the-shakemap-url).
 
-Inside PyFinder, `localhost` points back to PyFinder itself. The commands in
-step 5 can use `localhost` because you run them on the Docker host.
+Inside PyFinder, `localhost` points back to PyFinder itself. Commands you run on
+the Docker host can use `localhost` with the published port.
 
 ### Before you save
 
-- Keep `PYFINDER_SHAKEMAP_ENABLED=false` until step 7.
-- Leave `PYFINDER_ALERT_CONFIG=` empty to disable email. Review the
-  [email and overwrite settings](docs/installation-and-operations.md#overwrite-and-email-settings)
-  before enabling live work. By default, reusing a calculation ID replaces
-  the earlier results.
-- Leave the input directory at its container path. Both containers access
-  `runtime/` as `/home/sysop/runtime` and run as user and group `1000:1000`.
+Keep the other defaults for a first installation. The template already sets
+`PYFINDER_SHAKEMAP_ENABLED=false` for the checks in step 4, supplies the shared
+input path and disables email with `PYFINDER_ALERT_CONFIG=`.
 
-## 3. Choose the configurations for your regions
+> **Reusing a calculation ID replaces the previous results by default.**
+> To archive earlier results or enable notifications, see the
+> [email and overwrite settings](docs/installation-and-operations.md#overwrite-and-email-settings).
 
-You can finish the global installation without regional datasets. **Skipping
-regional setup leaves the configured regions active.** PyFinder still tries
-the matching ShakeMap profile for events in those areas. Review the
-[regional file checklist](docs/data-preparation.md#regional-file-checklist)
-before deciding which profiles to use.
+## 3. Build the images, prepare global data and start ShakeMap
 
-### FinDer settings
-
-Review `REGIONAL_PROFILES` in `../pyfinder/pyfinder/finderconfigs/profiles.py`.
-Keep the required global profile. If the supplied regions or settings don't
-fit your workflow, follow the [FinDer setup guide](docs/installation-and-operations.md#configure-finder-profiles).
-
-### ShakeMap coverage
-
-PyFinder chooses a ShakeMap profile separately, using the location of the
-selected FinDer solution written to `event.xml`. It can differ from the alert
-location. Keep the supplied mapping if it fits your workflow.
-
-To change coverage, place your boundary file in
-`../pyfinder/pyfinder/extern/shakemap_regional_wkt/`. Use a WKT `POLYGON` or
-`MULTIPOLYGON` with WGS84 longitude and latitude. Edit `regional-configurations`
-under `shakemap` in `../pyfinder/pyfinder/pyfinderconfig.py`. Keep at least one
-entry. For example, replace these three names with your area label, filename
-and the ShakeMap profile directory name from step 5.
-
-```text
-"regional-configurations": {
-    "my_service_area": {
-        "wkt": "my_coverage.wkt",
-        "configuration": "my_shakemap",
-    },
-},
-```
-
-Overlapping areas may share a profile. Outside all areas, PyFinder uses
-`global`. Conflicting matches or an unusable boundary also select `global`
-and produce a warning. See [regional configuration](docs/installation-and-operations.md#regional-configuration)
-for the separate roles of these files.
-
-**Finish source changes before building.** Changing these files later requires
-a PyFinder rebuild and container replacement. If ShakeMap needs an
-[additional model](docs/installation-and-operations.md#install-additional-shakemap-models),
-include it in the ShakeMap image before building.
-
-## 4. Build the images, prepare global data and start ShakeMap
-
-Build both images. Wait for each build to succeed before continuing.
+Build both images as supplied. PyFinder includes the regional settings and
+WKT boundary files it uses to select FinDer and ShakeMap profiles. Wait for
+both builds to succeed before continuing.
 
 ```sh
 make build COMPONENT=pyfinder && make build COMPONENT=shakemap
@@ -176,46 +134,25 @@ make build COMPONENT=pyfinder && make build COMPONENT=shakemap
 
 ### Prepare the two required grids
 
-The global installation test uses both files, even for regional deployments.
+**Already downloaded the grids elsewhere?** [Import your existing files](docs/data-preparation.md#use-files-you-already-have)
+instead of running the download command below.
 
-| Destination on the host | Purpose |
-| --- | --- |
-| `runtime/shakemap/data/global/vs30/global_vs30.grd` | Ground conditions |
-| `runtime/shakemap/data/global/topo/topo_30sec.grd` | Elevation for maps |
-
-Check which files are present and readable. Missing files are expected on a new
-installation. This check makes no changes.
+Otherwise, download the ground conditions and elevation grids from USGS.
+This command creates the folders, checks both files and reuses valid copies
+already in place. It leaves invalid files untouched and reports the problem.
 
 ```sh
-make data COMPONENT=shakemap DATA_ACTION=inspect
+make data COMPONENT=shakemap DATA_ACTION=provision
 ```
 
-Choose **one** route.
-
-- **Already in the destinations above** — go straight to validation.
-- **Already downloaded elsewhere** — [import your existing files](docs/data-preparation.md#use-files-you-already-have)
-  with `manage-shakemap-data.sh`, then return here for validation.
-- **Need a download** — run the command below. It downloads missing grids from
-  USGS and reuses valid copies. It leaves invalid existing files untouched.
-
-  ```sh
-  make data COMPONENT=shakemap DATA_ACTION=provision
-  ```
-
-Validate both files against the expected versions. Reading them can take time.
-
-```sh
-make data COMPONENT=shakemap DATA_ACTION=validate
-```
-
-Continue when `pinned_integrity_valid` is `true`. Otherwise follow the reported
-`corrective_action` and [grid replacement guide](docs/data-preparation.md#replace-an-existing-grid)
-before retrying.
+After a successful download or import, go straight to finalization. For
+manually placed files or troubleshooting, the [global grid guide](docs/data-preparation.md#global-grids)
+lists both destinations and the optional inspection and validation commands.
 
 ### Start ShakeMap and run the global test
 
-Finalization can download the [installation test data](docs/data-preparation.md#installation-test-data)
-even if you imported both grids locally. Follow that link to supply your own copy.
+Finalization automatically prepares the [installation test data](docs/data-preparation.md#installation-test-data).
+It can download this separate package even if you imported both grids locally.
 
 > **Before rerunning** let accepted work finish and save any results you need
 > from the test ID `shakemap-docker-verification`. Finalization replaces earlier
@@ -226,97 +163,15 @@ even if you imported both grids locally. Follow that link to supply your own cop
 make finalize COMPONENT=shakemap
 ```
 
-This prepares storage, checks access and calculates a supplied test earthquake.
+ShakeMap prepares storage, checks that the container can access it, verifies
+both grids and calculates a supplied test earthquake.
 Success prints the service address. **ShakeMap is already running.** On failure,
 it may be stopped or unavailable. Correct the reported problem before retrying.
 See [storage locations and access](docs/installation-and-operations.md#data-initialization-and-ownership)
 and [permission errors](docs/installation-and-operations.md#fix-permission-errors)
 if the container cannot access storage.
 
-## 5. Install and test your ShakeMap profiles
-
-If you're only checking the global installation, [continue to step 6](#6-check-pyfinder-before-starting-live-processing).
-The global test covers only the global profile. Test each regional profile
-you intend to use with an earthquake and station observations from its area.
-
-### Install the files
-
-Finalization copies bundled profiles only when the destination directory is
-absent. It leaves existing profiles untouched. For your own profile, create the
-directory named in step 3 and supply all five files shown here.
-
-```text
-runtime/shakemap/data/regional/my_shakemap/
-├── gmpe_sets.conf
-├── model.conf
-├── modules.conf
-├── products.conf
-└── select.conf
-```
-
-Follow the [regional file checklist](docs/data-preparation.md#regional-file-checklist)
-to place the required grids and model selection polygons and update paths
-inside the configuration files. The global download helper leaves these to you.
-Use paths beginning with `/home/sysop/runtime/` for files under `runtime/`.
-Ensure user and group `1000:1000` can read them. Avoid edits during calculations.
-Changes to these runtime files need no PyFinder rebuild.
-
-### Check for missing files and models
-
-Replace `my_shakemap` with your installed profile. The commands below use
-`http://localhost:9010` on the host. For a different address, add
-`--url http://127.0.0.1:19010` immediately after `shake-in-docker` in each
-command, using your actual host and port.
-
-```sh
-shake-in-docker check --configuration my_shakemap
-```
-
-Correct the reported problems and repeat. `NO_KNOWN_BLOCKERS` means the
-check found no known obstacles. Confirm it with a real calculation.
-
-> **Reading long reports** — The client prints JSON on one line. For a more
-> readable view, append `| python -m json.tool` to a `check`, `status` or
-> `products` command. Read the status in the report itself.
-
-### Run one representative calculation
-
-- Choose an unused calculation ID. The name `regional-test-001` is an example.
-  Set `TEST_ID` once and keep the same terminal open for all three commands.
-- Use `event.xml` and `event_dat.xml` from the same representative ShakeMap
-  input set. For a previous event, look in `runtime/shakemap/data/inputs/<id>/`
-  and confirm the files still match that event. Supply their absolute **host**
-  paths. Add another `--file` for each extra input, such as a rupture file.
-- Keep `--overwrite false` to archive an earlier calculation if an ID is reused.
-  The default `true` discards it.
-
-```sh
-TEST_ID=regional-test-001
-shake-in-docker submit "$TEST_ID" --configuration my_shakemap --overwrite false \
-  --file /absolute/path/event.xml --file /absolute/path/event_dat.xml
-```
-
-Save the returned `internal_sequence` and find it in the `jobs` list below.
-If the reply is lost, check the status before considering another submission.
-
-```sh
-shake-in-docker status "$TEST_ID"
-```
-
-Repeat `status` until the job finishes. On `FAILED`, read its error and logs.
-On `SUCCESS`, confirm `job_completed` and `products_ready` are both `true`
-and inspect the output.
-
-```sh
-shake-in-docker products "$TEST_ID"
-```
-
-Check that `current.internal_sequence` matches the saved number,
-`current.manifest_state` is `complete` and every required product passed.
-[Review the files, logs and calculation details](docs/verification.md#check-a-regional-calculation)
-and assess the maps for the intended region.
-
-## 6. Check PyFinder before starting live processing
+## 4. Check PyFinder before starting live processing
 
 Keep `PYFINDER_SHAKEMAP_ENABLED=false`. Both checks need the container name
 `pyfinder-docker` free. Even a stopped container occupies it. If one exists,
@@ -331,19 +186,16 @@ make verify-image
 
 Once you see `Installed image verification passed`, check the shared input
 directory and ShakeMap connection from a temporary PyFinder container.
-The command creates a report directory
-outside `runtime` under the existing workspace. Replace `probe-001` with a fresh
-name each time.
+The command creates a report folder in the workspace outside `runtime`.
+Replace `probe-001` with an unused name each time.
 
 ```sh
 make verify-caller EVIDENCE="$(cd .. && pwd -P)/probe-001"
 ```
 
-Look for `Finite installed caller checks passed` in the terminal and
-`"passed": true` in the saved `summary.json`. On failure, review the error and any
-saved logs, fix the problem and repeat with a new directory.
-
-Once both checks pass, review the deployment.
+When the terminal prints `Finite installed caller checks passed`, run the
+deployment check below. If the connection check fails, review the error and
+any saved `summary.json` and logs. Fix the problem and retry with a new directory.
 
 ```sh
 make check
@@ -351,12 +203,17 @@ make check
 
 **Expect a `BLOCKED` report and a nonzero exit** for the absent PyFinder
 container and disabled integration. [Review each finding](docs/verification.md#before-activation).
-Resolve other settings, service, global data and connection problems. Decide
-whether overdue work should run and whether email should be sent.
+Resolve other settings, service, global data and connection problems.
+If no scheduling database exists, PyFinder creates an empty queue at startup.
+Review the queue or email settings only if the report flags them.
 
-## 7. Start and operate PyFinder
+**Before relying on regional maps**, [check the ShakeMap profiles you use](docs/verification.md#check-a-regional-calculation).
+PyFinder automatically selects matching regions. The global test does not
+verify the separate grids and models that regional calculations may need.
 
-Set `PYFINDER_SHAKEMAP_ENABLED=true` in `deployment.env` only after step 6.
+## 5. Start and operate PyFinder
+
+Set `PYFINDER_SHAKEMAP_ENABLED=true` in `deployment.env` only after step 4.
 **Starting PyFinder begins live processing and can resume overdue work.**
 
 ```sh
@@ -369,14 +226,19 @@ Once both containers are running, check their images, mounts and settings.
 make verify
 ```
 
+**Installation is complete when you see `Host preflight passed`.** Leave both
+containers running for live processing. If verification fails, see
+[logs and troubleshooting](docs/installation-and-operations.md#logs-and-troubleshooting).
+
 If a selected regional profile fails because of a confirmed configuration
 problem, PyFinder may submit one separate global calculation. It records both
 attempts. ShakeMap itself never switches profiles.
 
-### Stop and restart
+## Stop and restart
 
 Let current work finish, then stop PyFinder first and check ShakeMap's queue.
-Use the host address and port from step 5.
+The queue command assumes the default host port `9010`. For another port, use
+`shake-in-docker --url http://127.0.0.1:19010 queue` with your published port.
 
 ```sh
 make stop COMPONENT=pyfinder
@@ -407,6 +269,7 @@ supervisor.
 | --- | --- |
 | Show container state | `make status` |
 | Diagnose problems | `make check` and [logs](docs/installation-and-operations.md#logs-and-troubleshooting) |
+| Add or change a region | [Optional regional configuration](docs/installation-and-operations.md#regional-configuration) |
 | Run a selected event | [Playback](docs/installation-and-operations.md#real-playback) |
 | List deployment commands | `make help` |
 

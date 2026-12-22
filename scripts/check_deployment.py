@@ -115,7 +115,7 @@ def build_report(deployment, config_path):
             "settings",
             "blocked",
             str(error),
-            "Create/review the literal settings file using deployment.env.example",
+            "Run make setup for a new installation or compare existing settings with deployment.env.example",
             config_file=str(config_path),
         )
 
@@ -165,12 +165,11 @@ def build_report(deployment, config_path):
                 if component == "pyfinder":
                     caller_running = False
                 add(component, "container", "blocked", "Canonical container is absent",
-                    ("During installation, keep the caller absent and integration disabled "
-                     "for make verify-image and make verify-caller; then review the queue and settings "
-                     "before enabling integration and make start COMPONENT=pyfinder"
+                    ("Expected before first startup. Keep PyFinder absent and integration disabled "
+                     "until make verify-image and make verify-caller pass. See README.md before starting live work."
                      if component == "pyfinder" else
-                     "Complete data validation and make finalize COMPONENT=shakemap for a new installation; "
-                     "use make start COMPONENT=shakemap only for an already-finalized compatible runtime"),
+                     "For a new installation, download or import the global grids and run make finalize COMPONENT=shakemap. "
+                     "Use make start COMPONENT=shakemap only for a compatible installation already finalized."),
                     container=container_name)
                 continue
             try:
@@ -178,15 +177,21 @@ def build_report(deployment, config_path):
                 running = container.get("State", {}).get("Running") is True
                 if component == "pyfinder":
                     caller_running = running
+                if running:
+                    action = "No action needed."
+                elif component == "pyfinder":
+                    action = (
+                        "Expected before a restart. Review any overdue work before starting PyFinder. "
+                        "For upgrades, preserve the container files first. See docs/installation-and-operations.md."
+                    )
+                else:
+                    action = (
+                        "For a compatible installation already finalized, use make start COMPONENT=shakemap. "
+                        "If finalization failed, correct the reported error before retrying. See README.md."
+                    )
                 add(component, "container", "usable" if running else "blocked",
                     "Canonical container is running" if running else "Canonical container is stopped",
-                    ("For installation or upgrade, finish the absent-caller image/probe checks "
-                     "and review queue/settings before explicit activation; "
-                     "see README and docs/installation-and-operations.md before replacing an existing caller"
-                     if component == "pyfinder" else
-                     "Use make start COMPONENT=shakemap for an already-finalized compatible runtime; "
-                     "otherwise follow data validation and finalization in README"),
-                    container=container_name)
+                    action, container=container_name)
                 if image is not None and not invalid:
                     wiring = deployment.container_problems(settings, component, image, container)
                     add(component, "wiring", "blocked" if wiring else "usable",
@@ -202,7 +207,7 @@ def build_report(deployment, config_path):
     queue_path = deployment.PYFINDER_RUNTIME / "pyfinder/state/scheduled_queries.sqlite3"
     queue = backlog(queue_path, caller_running=caller_running)
     add("pyfinder", "queue", queue.pop("status"), queue.pop("reason"),
-        "Preserve the queue; explicitly decide how existing pending work should be handled before activation",
+        "Preserve existing work. Resolve any uncertainty about the queue and review overdue work before restarting.",
         resolved_path=str(queue_path), **queue)
 
     catalog = {}
@@ -237,9 +242,8 @@ def build_report(deployment, config_path):
                     if caller["status"] == "ready" else
                     "PyFinder settings are incomplete or disabled"
                 ),
-                "Review component findings and saved settings; "
-                "integration stays disabled for preactivation image/probe checks, "
-                "then is explicitly enabled before continuous startup",
+                "Disabled integration is expected during installation checks. Correct any other settings errors. "
+                "Set PYFINDER_SHAKEMAP_ENABLED=true only when ready to start live processing.",
                 scope="source_configuration",
                 component_report=caller,
             )
@@ -443,7 +447,8 @@ def format_report(report):
     lines.append("  Installed caller recovery is unverified; global native success is not assured.")
     lines.append("\nLimits: no native/provider/SMTP execution or runtime changes. Static checks do not prove")
     lines.append("installed source freshness, scientific coverage or native success. Every configured routing")
-    lines.append("profile and global contributes to this assessment. Use --json for full details.")
+    lines.append("profile and global contributes to this assessment.")
+    lines.append("For full details, run ./scripts/check-deployment.sh --json")
     return "\n".join(lines)
 
 

@@ -9,8 +9,9 @@ You can keep your original downloads elsewhere.
 | Two global grids, even for a regional installation | [Import your copies](#use-files-you-already-have) or [download missing grids](#download-missing-grids) | Before finalizing ShakeMap |
 | Mapping support, STREC and Slab2 data | The image build | Automatic |
 | Data for the installation test | [ShakeMap finalization](#installation-test-data) | Automatic unless you supply a local copy |
-| Five configuration files for each bundled region | Finalization copies missing profile folders | Review the copies before use |
-| Regional grids, polygons and extra models | You and the people responsible for your regional models | [Check the profile requirements](#regional-file-checklist) before building or using it |
+| Built-in FinDer and ShakeMap coverage boundaries | PyFinder includes these in its image | Automatic |
+| Five configuration files for each bundled ShakeMap region | Finalization copies missing profile folders | Automatic |
+| Extra ShakeMap grids, model selection polygons and models | [Check what ShakeMap already has](#check-what-shakemap-already-has) | Only for regional calculations |
 
 ## Global grids
 
@@ -23,12 +24,23 @@ regional calculations.
 | `global_vs30.grd` | `runtime/shakemap/data/global/vs30/global_vs30.grd` |
 | `topo_30sec.grd` | `runtime/shakemap/data/global/topo/topo_30sec.grd` |
 
-To see which files already exist and are readable, run the following command.
-It makes no changes. If both are in place, go straight to [validation](#validate-the-grids).
+Choose one route. Both the download and import helpers create missing folders,
+check file sizes and checksums, reuse valid grids and leave invalid files
+untouched. Finalization checks the mounted grids again inside Docker.
+
+- **No local copies** — [download missing grids](#download-missing-grids).
+- **Files saved elsewhere** — [import your copies](#use-files-you-already-have).
+- **Files copied manually into the destinations above** — [validate the grids](#validate-the-grids).
+
+### Download missing grids
+
+Let the helper fetch missing grids from USGS.
 
 ```sh
-make data COMPONENT=shakemap DATA_ACTION=inspect
+make data COMPONENT=shakemap DATA_ACTION=provision
 ```
+
+Once the command succeeds, go straight to [finalization](../README.md#start-shakemap-and-run-the-global-test).
 
 ### Use files you already have
 
@@ -57,26 +69,31 @@ this deployment. `--no-download` prevents network requests for these grids.
 missing from the destination and you want the helper to download it, also omit
 `--no-download` and the preceding line's trailing `\`.
 
-### Download missing grids
+After a successful import, go straight to [finalization](../README.md#start-shakemap-and-run-the-global-test).
+To supply the separate test package yourself, see [installation test data](#installation-test-data).
 
-If you have no local copies to import, let the helper fetch missing grids from
-USGS. It checks the downloads and reuses valid files already installed.
+### Inspect existing grids
+
+**Optional.** If you're unsure what's already installed, this read-only
+command shows the paths, whether each grid exists and whether it's readable.
+It skips the full checksum check.
 
 ```sh
-make data COMPONENT=shakemap DATA_ACTION=provision
+make data COMPONENT=shakemap DATA_ACTION=inspect
 ```
 
 ### Validate the grids
 
-After either method, check both files against the sizes and checksums recorded
-for this release. Reading both complete files can take time.
+Use this read-only check for manually copied files, troubleshooting or checking
+an existing installation before finalizing it again. It reads both files in
+full. Skip it after a successful download or import with the helpers above.
 
 ```sh
 make data COMPONENT=shakemap DATA_ACTION=validate
 ```
 
 - **`pinned_integrity_valid: true`** means both grids match. Continue with
-  [finalization in step 4](../README.md#start-shakemap-and-run-the-global-test)
+  [finalization in step 3](../README.md#start-shakemap-and-run-the-global-test)
   on a new installation.
 - **A failed check** lists the path, reason and `corrective_action`. Check the
   location and read permissions first. Provisioning leaves an invalid existing
@@ -84,12 +101,12 @@ make data COMPONENT=shakemap DATA_ACTION=validate
 
 ### Installation test data
 
-Normally, `make finalize COMPONENT=shakemap` prepares the test package for the
-image version. It can download files even if you imported both grids locally.
+**Automatic by default.** `make finalize COMPONENT=shakemap` prepares the test
+package for the image version. It can download files even if you imported both grids locally.
 It reuses a valid package already in place. Keep test grids separate from
 the two global grids and from regional data.
 
-If you have the original test downloads, first list the required files. This
+Only follow these steps to import the original test downloads yourself. This
 example uses the current ShakeMap 4.5.0 image. For another release, use its
 matching checkout and image version in the destination folder.
 
@@ -107,30 +124,71 @@ python "$test_tool" prepare --source-dir /path/to/test-sources \
   --destination runtime/shakemap/data/test/4.5.0
 ```
 
-Look for `prepared` or `already-valid`. If you have an installed package in that
-location, you can check it directly with
+Look for `prepared` or `already-valid`, then return to
+[finalization](../README.md#start-shakemap-and-run-the-global-test).
+For troubleshooting only, you can check an existing package directly with
 `python "$test_tool" validate --destination runtime/shakemap/data/test/4.5.0`.
 Preserve incompatible packages separately. Renaming an older release does not
 make it compatible.
 
 ## Regional file checklist
 
-Use this section for the profiles you intend to run. A bundled profile is a
-starting point. The global download helper supplies **none** of the extra
-regional grids, model code or polygons. Get the approved versions from the
-profile owner and record their source and checksums. Keep your original copies.
+**Skip this section for the initial global installation.** PyFinder includes
+the boundaries it uses to select profiles. The polygons below serve a separate
+purpose inside ShakeMap, where they select scientific models. A matching
+filename alone does not mean the files are interchangeable.
+
+### Check what ShakeMap already has
+
+Start with the profile's result under `Configurations` in `make check`,
+even if the overall deployment is still blocked before startup. Reuse it
+if the service image, settings and files are unchanged. If your profile
+wasn't checked or you need individual file details, run this command with
+ShakeMap running. Replace `italy` and the host port with your own values.
+
+```sh
+shake-in-docker --url http://127.0.0.1:9010 check --configuration italy
+```
+
+- **`USABLE` in `make check` or `NO_KNOWN_BLOCKERS` in the direct check**
+  means no known prerequisites are missing. Keep the existing files and
+  [test a representative event](verification.md#run-one-representative-calculation).
+- **Missing or unreadable files** — check the reported path and [permissions](installation-and-operations.md#fix-permission-errors)
+  first. In the direct report's `findings`, look for `key` set to `layer_dir`
+  and read each polygon's `resolved_path` and `status`. ShakeMap can supply
+  layers from the image. An `OK` confirms readability alone.
+- **Missing models** — [check the model settings](#check-models-and-run-a-regional-test)
+  and review unresolved questions with the profile owner.
+- **`UNVERIFIED` or `INCOMPLETE`** — read the reason. Check service access
+  if no report was available. Resolve unknown model or data requirements
+  before relying on the profile.
+
+Obtain only missing files and model code. The global download helper supplies
+no additional regional data. Use approved versions from the profile owner,
+record their sources and checksums and keep your original copies.
 
 ### Choose the files
 
-Before building, inspect the examples in `../shakemap-docker/regional-configs/`.
-For example, open `italy/modules.conf` there to check which models the image
-will need. After finalization, edit the copies in the deployment directory.
+For reference, see the bundled profiles in `../shakemap-docker/regional-configs/`.
+For example, `italy/modules.conf` lists the model classes and modules for Italy.
+Apply changes to the copies in the deployment directory.
 
 | Profile | What to put in `runtime/shakemap/data/regional/<profile>/` |
 | --- | --- |
 | Bundled | Leave the folder absent until finalization copies it from the image. Even an empty existing folder prevents this copy. |
 | Custom | Copy `gmpe_sets.conf`, `model.conf`, `modules.conf`, `products.conf` and `select.conf` from your approved configuration or adapt a complete example. |
 | Already installed | Back up the existing files before editing. Supply any missing files yourself. Finalization skips existing folders. |
+
+For example, a custom profile named `my_shakemap` has this layout.
+
+```text
+runtime/shakemap/data/regional/my_shakemap/
+├── gmpe_sets.conf
+├── model.conf
+├── modules.conf
+├── products.conf
+└── select.conf
+```
 
 The table lists the files named by the bundled configurations. Each also uses
 `topo_30sec.grd` for mapping. For a modified profile, follow its actual settings.
@@ -155,23 +213,13 @@ Keep the grid chosen for the profile. In particular, `global_vs30.grd` and
 
 ### Place the files and update the paths
 
-With ShakeMap running, check the files it can already read. This example uses
-Italy and the default host port. Substitute your profile and port.
-
-```sh
-shake-in-docker --url http://127.0.0.1:9010 check --configuration italy
-```
-
-In `findings`, look for entries with `key` set to `layer_dir`. Check the
-`resolved_path` and `status` for each polygon. An `OK` means the file is
-readable. Check its contents and suitability separately.
-
 Wait for calculations using the profile to finish before making changes.
-For Italy, edit the copies under `runtime/shakemap/data/regional/italy/`.
+Correct only the paths that need attention. For Italy, edit the copies under
+`runtime/shakemap/data/regional/italy/`.
 
-1. **Ground conditions.** Copy the approved grid to
-   `runtime/shakemap/data/regional/global_italy_vs30_clobber.grd`. In `model.conf`,
-   set `[data] vs30file` to
+1. **Ground conditions.** If the approved grid is missing, you can copy it to
+   `runtime/shakemap/data/regional/global_italy_vs30_clobber.grd`. To use
+   this location, set `[data] vs30file` in `model.conf` to
    `/home/sysop/runtime/shakemap/data/regional/global_italy_vs30_clobber.grd`.
    Multiple profiles can use the same approved file. Avoid adding a shared
    folder directly under `regional/` because ShakeMap lists folders as profiles.
@@ -206,10 +254,8 @@ before changing its import path or [adding a model to the image](installation-an
   additional service support and review of its site model. Do not invent a
   substitute grid or disable amplification to clear a warning.
 
-For missing files, compare the reported path with the mounted location. For
-missing models, check imports. Resolve unknowns with the profile owner.
-Repeat the [file check](#place-the-files-and-update-the-paths), then
-[submit a representative regional event](../README.md#run-one-representative-calculation).
+After changes, repeat the [profile check](#check-what-shakemap-already-has).
+Once the findings are resolved, [submit a representative regional event](verification.md#run-one-representative-calculation).
 A successful global test or a listed profile does not establish regional accuracy.
 
 ## Replace an existing grid
@@ -232,6 +278,6 @@ until finalization activates the replacements.
 > calculation. A later failure can leave the service unavailable with the new
 > grids already installed.
 
-Run `make finalize COMPONENT=shakemap` when ready. After it succeeds, [validate
-the active grids](#validate-the-grids) and recheck affected profiles before
+Run `make finalize COMPONENT=shakemap` when ready. It checks the newly active
+grids. After it succeeds, recheck affected profiles before
 [resuming PyFinder](installation-and-operations.md#stop-and-restart).

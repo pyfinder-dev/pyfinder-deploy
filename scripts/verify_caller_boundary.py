@@ -1,4 +1,4 @@
-"""Finite installed-caller checks with an explicit optional synthetic calculation."""
+"""Check the connection from PyFinder to ShakeMap with an optional synthetic calculation."""
 
 from __future__ import annotations
 
@@ -221,7 +221,7 @@ def cleanup_marker(path, nonce):
 
 def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome="SUCCESS"):
     """Run one disposable canonical caller; retain evidence outside the runtime."""
-    deployment.progress("Caller verification: checking settings, shared inputs and canonical caller absence")
+    deployment.progress("Checking settings, shared inputs and availability of the pyfinder-docker name")
     runtime = deployment.service_runtime(settings)
     if (fixture is None) != (event_id is None):
         raise deployment.DeploymentError("Calculation fixture and event ID must be supplied together")
@@ -364,10 +364,11 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=deployment.ROOT / "deployment.env")
-    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--evidence", type=Path, required=True,
+                        help="New report directory outside runtime. Use an absolute path with an existing resolved parent.")
     parser.add_argument("--calculation-fixture", type=Path,
                         help="Explicitly submit one synthetic native calculation from this JSON fixture")
-    parser.add_argument("--event-id", help="Fresh caller-owned pyfinder-verification-..._t00000 ID")
+    parser.add_argument("--event-id", help="Unused calculation ID in the form pyfinder-verification-..._t00000")
     parser.add_argument("--expect-native", choices=("SUCCESS", "FAILED"), default="SUCCESS",
                         help="Assert this native outcome; FAILED never means deployment readiness")
     arguments = parser.parse_args()
@@ -405,12 +406,13 @@ def main():
             file=sys.stderr,
         )
         return 1
-    print(f"Finite installed caller checks passed; evidence: {arguments.evidence}")
+    print(f"Finite installed caller checks passed. Report saved in {arguments.evidence}")
     if arguments.calculation_fixture is None:
-        print("No production workflow or scientific calculation ran; the canonical caller is absent.")
+        print("No live processing or calculation ran. The temporary PyFinder container was removed.")
         print(
-            "Next: review queue, email policy and optional regional-profile limitations; "
-            "explicitly enable integration and start the caller only when intended. See README.md."
+            "Run make check before enabling integration. Expect BLOCKED and a nonzero exit "
+            "because PyFinder is absent and integration is disabled. "
+            "See docs/verification.md for other findings."
         )
     else:
         print("Explicit fixture outcome matched; inspect retained evidence. No production workflow ran and no deployment readiness is claimed.")
