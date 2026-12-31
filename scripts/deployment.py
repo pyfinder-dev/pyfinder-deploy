@@ -568,7 +568,7 @@ def dispatch(args):
                [args.data_action, "--runtime", str(service_runtime())])
         if args.data_action in {"provision", "validate"}:
             progress(
-                "Both global grids passed validation. For a new installation, "
+                "Both global grids passed validation. Once the ShakeMap image is built, "
                 "run make finalize COMPONENT=shakemap to start and test ShakeMap."
             )
         elif args.data_action == "stage":
@@ -585,6 +585,20 @@ def dispatch(args):
     elif args.action == "finalize":
         if component != "shakemap":
             raise DeploymentError("Finalization belongs to ShakeMap; use --component shakemap")
+        # A failed Docker query does not establish that the image is missing.
+        # Leave image identity and release verification to the ShakeMap helper.
+        try:
+            image = run(["docker", "image", "ls", "--quiet", "shakemap-docker:latest"],
+                        cwd=ROOT, capture=True)
+        except DeploymentError as error:
+            raise DeploymentError(
+                "Could not list Docker images. Check Docker access with docker info."
+            ) from error
+        if not image.strip():
+            raise DeploymentError(
+                "Docker has no local shakemap-docker:latest image. "
+                "Run make build COMPONENT=shakemap, then retry make finalize COMPONENT=shakemap."
+            )
         helper(settings, component, "finalize-shakemap.sh", service_arguments(settings))
         progress(
             "ShakeMap is running. For a new installation, keep PYFINDER_SHAKEMAP_ENABLED=false "

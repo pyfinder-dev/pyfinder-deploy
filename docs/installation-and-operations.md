@@ -11,7 +11,7 @@ when you need to change settings, resolve an error or maintain a running system.
 
 ## Host prerequisites
 
-Use Docker with a running daemon, Bash, Make, Git and Python 3.11 or newer.
+Use Docker with a running daemon and Buildx, Bash, Make, Git and Python 3.11 or newer.
 Builds and downloads need network access. Resolve certificate or checksum errors
 before continuing. The host runs the management tools and the `shake-in-docker`
 client. Docker runs PyFinder, ParamWS, FinDer and ShakeMap.
@@ -52,6 +52,8 @@ newer. If tools are missing, follow the
 | ShakeMap | `shakemap-docker:latest` | `shakemap-docker` |
 
 FinDer comes from the required `ghcr.io/sceylan/finder-base:gmt5` base image.
+[Sign in and check image access](../README.md#access-to-the-finder-base-image)
+on the machine where you build PyFinder.
 The legacy `pyfinder-docker` repository is separate and unnecessary here.
 
 ## Settings and connectivity
@@ -494,12 +496,27 @@ logs while the services are stopped.
 
 | Problem | Next step |
 | --- | --- |
+| `No such image: shakemap-docker:latest` during finalization | Run `make build COMPONENT=shakemap` on the same Docker host. After it succeeds, retry `make finalize COMPONENT=shakemap`. Keep the grids you already prepared. Older versions may label this error as a mount inspection failure. |
 | Missing image | Build the named component and repeat its checks. |
 | A PyFinder container already exists during verification | Follow the [upgrade procedure](#upgrade-the-caller) even if the container is stopped. |
 | Image, settings or mounts have changed | Confirm the checkout and settings. Replace PyFinder using the upgrade procedure or [finalize ShakeMap](#data-initialization-and-ownership) as appropriate. |
-| Access denied | [Check the affected path and permissions](#fix-permission-errors). |
+| `denied: denied` fetching `ghcr.io/sceylan/finder-base` | [Check the GitHub account, token and package access](../README.md#access-to-the-finder-base-image). |
+| Docker warns about the legacy builder | [Check Buildx](#check-buildx). |
+| Access denied on a runtime file or folder | [Check the affected path and permissions](#fix-permission-errors). |
 | Missing or invalid global file | Inspect this checkout's runtime and follow [data preparation](data-preparation.md#global-grids). Preserve existing files until you know why validation failed. |
 | Regional file or module missing | Check the reported path inside the container and the profile's [file list](data-preparation.md#regional-file-checklist). Review [additional models](#install-additional-shakemap-models) for import errors. |
+
+### Check Buildx
+
+The [legacy builder warning](https://docs.docker.com/engine/deprecated/#legacy-builder-fallback)
+means Docker fell back to its older builder. A registry denial is a separate
+problem. PyFinder's Dockerfile uses BuildKit features such as `COPY --chmod`.
+
+Run `docker buildx version` on the build machine. If the command fails, install
+or repair the Buildx plugin for your Docker installation. For example, the
+[official Docker packages for Ubuntu](https://docs.docker.com/engine/install/ubuntu/#install-using-the-apt-repository)
+provide `docker-buildx-plugin`. Once the command prints a version, return to
+[the build step](../README.md#build-both-images).
 
 ## Stop and restart
 

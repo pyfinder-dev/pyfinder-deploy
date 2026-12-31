@@ -40,7 +40,8 @@ Let the helper fetch missing grids from USGS.
 make data COMPONENT=shakemap DATA_ACTION=provision
 ```
 
-Once the command succeeds, go straight to [finalization](../README.md#start-shakemap-and-run-the-global-test).
+Once the grids are ready and [both images have built](../README.md#build-both-images),
+continue to [finalization](../README.md#start-shakemap-and-run-the-global-test).
 
 ### Use files you already have
 
@@ -69,7 +70,8 @@ this deployment. `--no-download` prevents network requests for these grids.
 missing from the destination and you want the helper to download it, also omit
 `--no-download` and the preceding line's trailing `\`.
 
-After a successful import, go straight to [finalization](../README.md#start-shakemap-and-run-the-global-test).
+After a successful import, finish any [pending image builds](../README.md#build-both-images)
+and continue to [finalization](../README.md#start-shakemap-and-run-the-global-test).
 To supply the separate test package yourself, see [installation test data](#installation-test-data).
 
 ### Inspect existing grids

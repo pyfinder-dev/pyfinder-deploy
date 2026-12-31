@@ -12,10 +12,10 @@ and saves the results. Each runs in its own Docker container.
 
 ## 1. Prepare your workspace and host tools
 
-You need Docker running, Bash, Make, Git and Python 3.11 or newer. Run these
-commands on the machine running Docker Desktop or Docker Engine.
-The containers supply PyFinder, ParamWS, FinDer
-and ShakeMap. Building PyFinder requires access to `ghcr.io/sceylan/finder-base:gmt5`.
+You need Docker with Buildx, Bash, Make, Git and Python 3.11 or newer. Run
+these commands on the machine running Docker Desktop or Docker Engine.
+The containers supply PyFinder, ParamWS, FinDer and ShakeMap. Docker needs
+[access to the FinDer base image](#access-to-the-finder-base-image) on that machine.
 
 **Choose a workspace with room for the data and results.** Keep all three
 repositories together. Both containers automatically share the same host
@@ -128,13 +128,53 @@ email with `PYFINDER_ALERT_CONFIG=`.
 
 ## 3. Build the images, prepare global data and start ShakeMap
 
-Build both images as supplied. PyFinder includes the regional settings and
-WKT boundary files it uses to select FinDer and ShakeMap profiles. Wait for
-both builds to succeed before continuing.
+### Access to the FinDer base image
+
+PyFinder builds from `ghcr.io/sceylan/finder-base:gmt5`. GitHub can grant access
+to the source repository and the image separately. If Docker can already pull
+this image, skip to [building both images](#build-both-images).
+
+**First sign-in or `denied: denied` from `ghcr.io`?** On the build machine,
+use the same local account that runs `make build`.
+
+1. Use a GitHub account with read access to the `sceylan/finder-base` package.
+   If you need access, ask the package owner.
+2. Use a GitHub personal access token **(classic)** with `read:packages`.
+   You can [create one in GitHub](https://github.com/settings/tokens/new?scopes=read:packages).
+   [Authorize the token for single sign-on](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-with-a-personal-access-token-classic)
+   if your organization requires it.
+3. Replace `YOUR_GITHUB_USERNAME` with your GitHub username. Paste the token at
+   Docker's password prompt. Keep it out of commands and `deployment.env`.
 
 ```sh
-make build COMPONENT=pyfinder && make build COMPONENT=shakemap
+docker login ghcr.io --username YOUR_GITHUB_USERNAME
+docker pull --platform linux/amd64 ghcr.io/sceylan/finder-base:gmt5
 ```
+
+If login succeeds but the pull is denied, check the token permissions. Ask
+the owner to confirm that your account can read the package and that the
+`gmt5` tag is available.
+
+### Build both images
+
+If Docker warns about the legacy builder, [check Buildx](docs/installation-and-operations.md#check-buildx).
+
+Build PyFinder first. It includes the regional settings and WKT boundary
+files for selecting FinDer and ShakeMap profiles.
+
+```sh
+make build COMPONENT=pyfinder
+```
+
+Then build ShakeMap. Its build checks the image before naming it
+`shakemap-docker:latest`.
+
+```sh
+make build COMPONENT=shakemap
+```
+
+If a build fails, fix the error and retry just that build. Continue once
+both have succeeded.
 
 ### Prepare the two required grids
 
@@ -149,7 +189,7 @@ already in place. It leaves invalid files untouched and reports the problem.
 make data COMPONENT=shakemap DATA_ACTION=provision
 ```
 
-After a successful download or import, go straight to finalization. For
+Once both images and grids are ready, continue to finalization. For
 manually placed files or troubleshooting, the [global grid guide](docs/data-preparation.md#global-grids)
 lists both destinations and the optional inspection and validation commands.
 
