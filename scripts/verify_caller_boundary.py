@@ -108,12 +108,14 @@ with tempfile.TemporaryDirectory(prefix="pyfinder-boundary-") as temporary:
         with (inputs / context["caller_marker"]).open("x") as stream:
             stream.write(context["nonce"])
 
-        client = ShakeMapClient(settings["service-url"], timeout=10)
-        health = client.health()
-        assert health["ready"] is True, "service not ready"
-        # Compare the endpoint reached from this network before permitting
-        # even an explicitly requested fixture to submit work.
-        configuration = client.configuration()
+        # Exercise the same installed check that gates continuous startup.
+        client = ShakeMapClient(
+            settings["service-url"],
+            timeout=min(10, settings.get("request-timeout-seconds", 30)),
+        )
+        health, configuration = client.check_readiness(
+            shared_runtime=os.environ["SHAKEMAP_SHARED_RUNTIME_ROOT"]
+        )
         service = {
             "shared_service_root": configuration["shared_service_root"],
             "image_id": configuration["identity"]["deployment"]["image_id"],
@@ -301,11 +303,12 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
         fixture_code = Path(calculation_fixture.__file__).read_text() + "\n"
     program = "import json\ncontext = json.loads(" + repr(json.dumps(context)) + ")\n" + fixture_code + CONTAINER_PROBE
     arguments = ["docker", "run", "--rm", "--interactive", "--name", CONTAINER,
+                 "--network", deployment.NETWORK,
                  "--cidfile", str(cidfile), "--label", f"{LABEL}={OWNER}",
                  "--platform", "linux/amd64", "--pull=never", "--user", "1000:1000",
                  "--mount", f"type=bind,source={runtime},target={deployment.CONTAINER_RUNTIME}",
                  "--workdir", "/home/sysop", "--entrypoint", PYTHON]
-    for key in deployment.APPLICATION_KEYS:
+    for key in (*deployment.APPLICATION_KEYS, "SHAKEMAP_SHARED_RUNTIME_ROOT"):
         arguments.extend(["--env", key])
     arguments.extend([image_id, "-I", "-"])
 

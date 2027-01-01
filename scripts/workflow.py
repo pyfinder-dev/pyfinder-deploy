@@ -1,7 +1,7 @@
 """Guided lifecycle for the two components. Individual component commands remain available."""
 
 import importlib.util
-from ipaddress import IPv4Address
+import json
 import os
 from pathlib import Path
 import stat
@@ -37,24 +37,6 @@ def confirm(word, message):
         raise d.DeploymentError("Cancelled.")
 
 
-def default_url():
-    """Only infer the address for known Docker networking defaults."""
-    if os.environ.get("SHAKEMAP_URL"):
-        return os.environ["SHAKEMAP_URL"]
-    engine = d.run(["docker", "info", "--format", "{{.OperatingSystem}} {{json .SecurityOptions}}"],
-                   cwd=d.ROOT, capture=True, timeout=15)
-    if "Docker Desktop" in engine:
-        return "http://host.docker.internal:9010"
-    if sys.platform.startswith("linux") and "rootless" not in engine:
-        try:
-            gateway = d.run(["docker", "network", "inspect", "bridge", "--format",
-                             "{{(index .IPAM.Config 0).Gateway}}"], cwd=d.ROOT, capture=True, timeout=15)
-            return f"http://{IPv4Address(gateway.strip())}:9010"
-        except (ValueError, d.DeploymentError):
-            pass
-    raise d.DeploymentError("Cannot infer the host address. Supply SHAKEMAP_URL for the new settings file.")
-
-
 def prepare_settings(config):
     if config.is_symlink():
         raise d.DeploymentError("The guided installer needs a regular deployment.env in this checkout.")
@@ -62,7 +44,7 @@ def prepare_settings(config):
     if not config.exists():
         defaults = {"PYFINDER_REPOSITORY": str((d.ROOT.parent / "pyfinder").resolve()),
                     "SHAKEMAP_REPOSITORY": str((d.ROOT.parent / "shakemap-docker").resolve()),
-                    "PYFINDER_SHAKEMAP_URL": default_url()}
+                    "PYFINDER_SHAKEMAP_URL": os.environ.get("SHAKEMAP_URL") or d.SERVICE_URL}
         if any(any(c in value for c in "$`;|&<>\r\n\0") for value in defaults.values()):
             raise d.DeploymentError("Use literal repository paths and an HTTP(S) URL without shell syntax.")
         problems = d.settings_problems(d.read_settings(d.ROOT / "deployment.env.example") | defaults)
@@ -160,6 +142,60 @@ def review(config, *, new_caller):
     return queue
 
 
+def grid_inventory(settings):
+    """Use ShakeMap's own paths and presence checks without reading grid contents."""
+    root = d.component_root(settings, "shakemap")
+    try:
+        output = d.run([str(root / "scripts/manage-shakemap-data.sh"), "inspect",
+                        "--runtime", str(d.service_runtime())], cwd=root, capture=True, timeout=30)
+        assets = json.loads(output)["assets"]
+        return {option: assets[name] for option, name in (
+            ("VS30_SOURCE", "global_vs30"), ("TOPO_SOURCE", "global_topography")
+        )}
+    except d.DeploymentError as error:
+        raise d.DeploymentError(
+            "Cannot inspect the grids. Check access with make data DATA_ACTION=inspect."
+        ) from error
+    except (KeyError, TypeError, ValueError) as error:
+        raise d.DeploymentError("Cannot read grid inventory. Check the ShakeMap checkout version.") from error
+
+
+def preview_grids(assets):
+    """Show the Stage 2 choices before building anything. Checksums run during provisioning."""
+    d.progress("\nShakeMap global grids")
+    blocked = []
+    downloads = []
+    try:
+        for option, asset in assets.items():
+            path = Path(asset["path"])
+            source = os.environ.get(option)
+            if asset["present"]:
+                action = "check and reuse existing file"
+                if source:
+                    action += f" (takes priority over {option})"
+            elif source:
+                action = f"copy from {source}"
+                try:
+                    if not Path(source).is_file() or not os.access(source, os.R_OK):
+                        blocked.append(f"Check {option}. No readable file at {source}.")
+                except OSError as error:
+                    blocked.append(f"Cannot inspect {option} at {source}. {error}")
+            else:
+                action = "download from USGS"
+                downloads.append(f'{option}="/path/to/{path.name}"')
+            d.progress(f"  {path.name} ({asset['expected_size'] / 1_000_000:.0f} MB)  {action}")
+            if asset["staged"]:
+                d.progress("    A replacement is waiting. Stage 3 will check it and use it in place of this grid.")
+    except (KeyError, TypeError, ValueError) as error:
+        raise d.DeploymentError("Cannot read grid inventory. Check the ShakeMap checkout version.") from error
+    if blocked:
+        raise d.DeploymentError("\n".join(blocked))
+    if downloads:
+        d.progress("  Already have a file marked for download? Cancel and repeat your command with\n  "
+                   + " ".join(downloads))
+    d.progress("  Builds and the separate California test package may still need internet access.")
+
+
 def install(config):
     d.progress(d.stage_header(1))
     containers = d.check_ownership()
@@ -168,8 +204,7 @@ def install(config):
                                          and not containers[SERVICE]["State"]["Running"]):
             raise d.DeploymentError(MISSING_SERVICE)
         raise d.DeploymentError("PyFinder already exists. Use make start to resume or see the upgrade guide.")
-    for name in ("NO_CACHE", "NO_DOWNLOAD"):
-        d.option(name)
+    d.option("NO_CACHE")
     try:
         d.run(["docker", "buildx", "version"], cwd=d.ROOT, capture=True, timeout=15)
     except d.DeploymentError as error:
@@ -194,23 +229,36 @@ def install(config):
                        "Otherwise see docs/installation-and-operations.md#retry-an-installation.")
         d.require_shakemap(settings)
         d.progress("Using the existing ready ShakeMap service. Skipping builds and data preparation.")
+        if os.environ.get("VS30_SOURCE") or os.environ.get("TOPO_SOURCE"):
+            d.progress("[WARNING] Supplied grids were not imported. See docs/data-preparation.md for replacements.")
     else:
         def check_installation():
             if d.check_ownership() or d.load_settings(config) != settings:
                 raise d.DeploymentError("Containers or settings changed. Review before continuing.")
 
-        confirm("INSTALL", f"Build both images and publish ShakeMap on port {settings['SHAKEMAP_PORT']}?\n"
-                "This installs missing host tools and may download data, activate staged\n"
-                "grids and archive an earlier test. PyFinder stays offline.\n"
+        reviewed = grid_inventory(settings)
+        preview_grids(reviewed)
+        confirm("INSTALL", f"Build both images and publish ShakeMap on 127.0.0.1:{settings['SHAKEMAP_PORT']}?\n"
+                "This installs missing host tools, prepares the grids above and runs the global test.\n"
+                "An earlier test may be archived. PyFinder stays offline.\n"
                 "Cancelling keeps deployment.env and the folders for later use.")
         check_installation()
         d.progress(d.stage_header(3))
+        d.progress("[1/3] Build the PyFinder and ShakeMap images.")
         install_tools(settings)
         for component in ("pyfinder", "shakemap"):
             d.build_image(settings, component, fresh=True)
         check_installation()
+        if grid_inventory(settings) != reviewed:
+            raise d.DeploymentError("Grid choices changed during the build. Repeat make install to review them.")
+        d.progress("[2/3] Prepare the two ShakeMap grids and check both files.")
         d.prepare_data(settings, "provision")
         check_installation()
+        # Provisioning fills missing active files. It never stages replacements.
+        for option, asset in grid_inventory(settings).items():
+            if not asset["present"] or asset["staged"] != reviewed[option]["staged"]:
+                raise d.DeploymentError("Grid availability or staging changed. Review the grids before finalizing.")
+        d.progress("[3/3] Run the global test and start ShakeMap.")
         d.finalize_service(settings)
     d.progress(d.stage_header(4))
     verify_new_caller(settings, os.environ.get("EVIDENCE"))
@@ -275,7 +323,8 @@ def wait_for_listener(log, before, timeout=45):
                 d.progress("[OK] EMSC listener connected.")
                 return
         time.sleep(1)
-    raise d.DeploymentError(f"Could not confirm a new EMSC connection. Inspect {log}.")
+    raise d.DeploymentError("Could not confirm a new EMSC connection. Check docker logs pyfinder-docker "
+                            f"for startup errors before checking {log}.")
 
 
 def start(config):
@@ -321,7 +370,7 @@ def start(config):
             enable_caller(config)
             settings = d.load_settings(config)
         d.progress(d.stage_header(5))
-        d.start_caller(settings)
+        d.start_caller(settings, guided=True)
         wait_for_listener(log, before)
         d.preflight(settings, show_log_hint=False)
 
@@ -341,7 +390,7 @@ def stop(config, timeout=300):
     if service and service["State"]["Running"]:
         d.progress("Waiting for ShakeMap to finish accepted jobs...")
         try:
-            url = d.require_shakemap(d.load_settings(config))
+            url, _ = d.require_shakemap(d.load_settings(config), for_stop=True)
         except d.DeploymentError as error:
             raise d.DeploymentError(f"ShakeMap was left running. {error}") from error
         deadline = time.monotonic() + timeout

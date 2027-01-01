@@ -19,14 +19,16 @@ The action column shows which command it passes to `deploy`.
 
 ## Individual commands
 
-Use individual commands for troubleshooting or [planned maintenance](../docs/installation-and-operations.md).
-For a manual installation, follow the same order as the five stages in the guided installer.
+For a new installation, [prepare the folders and settings](../README.md#prepare-the-folders-and-settings)
+and follow the three stages in order.
 
-1. **Prepare the workspace** by installing the [host tools](../docs/installation-and-operations.md#host-prerequisites) and running `make setup`.
-2. **Configure the connection** in `deployment.env`. Set both repository paths and the [ShakeMap URL](../docs/installation-and-operations.md#choose-the-shakemap-url).
-3. **Build both images** and [prepare the grids](../docs/data-preparation.md#download-missing-grids). Then [start and test ShakeMap](../docs/installation-and-operations.md#data-initialization-and-ownership).
-4. **Check PyFinder** by [testing its image and connection, then reviewing the queue](../docs/verification.md#before-activation).
-5. **Start and verify PyFinder** with `make start` when you are ready to approve live processing.
+1. [Build PyFinder and ShakeMap](../README.md#stage-1-build-pyfinder-and-shakemap).
+2. [Put the two files in place or run `make data`](../README.md#stage-2-prepare-the-shakemap-data).
+3. [Test and start ShakeMap](../README.md#stage-3-test-and-start-shakemap).
+
+Then [check PyFinder](../README.md#check-pyfinder-before-starting-it) and
+[review your regions and queue](../README.md#5-start-live-processing).
+For an existing deployment, follow the [maintenance guide](../docs/installation-and-operations.md).
 
 ### Before you run a command
 
@@ -37,8 +39,8 @@ For a manual installation, follow the same order as the five stages in the guide
 - **`make reset` permanently deletes scheduler rows without confirmation.**
   Read the [reset procedure](../docs/installation-and-operations.md#deliberate-scheduler-reset) first.
 
-Replace `NAME` with `pyfinder` or `shakemap`. Set `COMPONENT` on the Make
-command line. To use a script directly, run `source ../.venv/bin/activate`
+Replace `NAME` with `pyfinder` or `shakemap`. Only set `COMPONENT` where
+shown. To use a script directly, run `source ../.venv/bin/activate`
 first. Each script supplies its own action to `deploy`.
 
 | Make | Action and arguments | Script in `scripts/` |
@@ -48,7 +50,8 @@ first. Each script supplies its own action to `deploy`.
 | `make verify` | `verify` | `verify-deployment.sh` |
 | `make setup` | `setup` | `setup-deployment.sh` |
 | `make build COMPONENT=NAME` | `build --component NAME` | `build-deployment.sh` |
-| `make data COMPONENT=shakemap DATA_ACTION=ACTION` | `data --component shakemap --data-action ACTION` | `data-deployment.sh` |
+| `make data` | `data --component shakemap --data-action provision` | `data-deployment.sh` |
+| `make data DATA_ACTION=ACTION` | `data --component shakemap --data-action ACTION` | `data-deployment.sh` |
 | `make finalize COMPONENT=shakemap` | `finalize --component shakemap` | `finalize-deployment.sh` |
 | `make verify-image` | `verify --live --component pyfinder` | `verify-deployment.sh` |
 | `make verify-caller` | `verify-caller` (optional `--evidence PATH`) | `verify-caller-deployment.sh` |
@@ -65,10 +68,10 @@ build and data options in the environment. Keep them out of `deployment.env`.
 
 | Option | Where it applies |
 | --- | --- |
-| `SHAKEMAP_URL` | Address reachable from PyFinder when `install` creates a new settings file. Edit `PYFINDER_SHAKEMAP_URL` in an existing file. |
+| `SHAKEMAP_URL` | Optional URL for the same [ShakeMap service](../docs/installation-and-operations.md#choose-the-shakemap-url) when creating a settings file. For an existing file edit `PYFINDER_SHAKEMAP_URL`. |
 | `NO_CACHE=1` | Skip Docker layer cache on builds performed by `install` or `build`. |
-| `DATA_ACTION` | [Inspect, validate, provision or stage global grids](../docs/data-preparation.md#global-grids) with `inspect`, `validate`, `provision` or `stage`. |
-| `VS30_SOURCE`, `TOPO_SOURCE`, `NO_DOWNLOAD=1` | Supply local grid files or prevent grid downloads during `install`, `provision` or `stage`. Other downloads can still occur. |
+| `DATA_ACTION` | Omit this for ordinary downloads and copies. Use `inspect` to [list files](../docs/data-preparation.md#inspect-existing-grids), `validate` to [check both files](../docs/data-preparation.md#validate-the-grids), or `stage` on the Make command line to [prepare replacements](../docs/data-preparation.md#replace-an-existing-grid). |
+| `VS30_SOURCE`, `TOPO_SOURCE` | Supply one or both [local files](../docs/data-preparation.md#use-files-you-already-have). Supplying both paths prevents both grid downloads. |
 | `EVIDENCE` | Choose an unused absolute [report directory](../docs/verification.md#find-the-report) for `make install` or `make verify-caller`. |
 
 ## Alternate settings

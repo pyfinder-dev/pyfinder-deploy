@@ -1,22 +1,22 @@
 # Prepare ShakeMap data
 
-**First installation.** [`make install`](../README.md) downloads missing
-global grids, checks them and prepares the installation test. If you already
-have the grids, [supply their paths](#use-files-you-already-have). You can
-leave the original files where they are.
+**First installation.** If you already have one or both global grids,
+[supply their paths](#use-files-you-already-have) when you run
+[`make install`](../README.md). Otherwise the installer offers to download
+the missing files. It shows the planned action per grid before approval.
 
 **Existing installation.** [Inspect](#inspect-existing-grids) or
 [validate](#validate-the-grids) the grids before deciding whether to
 [replace a file](#replace-an-existing-grid).
 
-Run commands from `pyfinder-deploy`. For individual `make data` commands,
-first complete steps 1 and 2 of [manual setup](../scripts/README.md#individual-commands).
+Run commands from `pyfinder-deploy`. Before using `make data` for the first
+time, [prepare the folders and settings](../README.md#prepare-the-folders-and-settings).
 
 | What you need | Who supplies it | When |
 | --- | --- | --- |
 | Two global grids, even for a regional installation | [Import your copies](#use-files-you-already-have) or [download missing grids](#download-missing-grids) | Before finalizing ShakeMap |
 | Mapping support, STREC and Slab2 data | The image build | Automatic |
-| Data for the installation test | [ShakeMap finalization](#installation-test-data) | Automatic unless you supply a local copy |
+| California verification package | [Reuse, import or download](#installation-test-data) | Required during finalization, even for a global installation |
 | Built-in FinDer and ShakeMap coverage boundaries | PyFinder includes these in its image | Automatic |
 | Five configuration files for each bundled ShakeMap region | Finalization copies missing profile folders | Automatic |
 | Extra ShakeMap grids, model selection polygons and models | [Check what ShakeMap already has](#check-what-shakemap-already-has) | Only for regional calculations |
@@ -27,65 +27,87 @@ The VS30 grid describes ground conditions. The topography grid supplies elevatio
 for maps. The global installation test needs both, even if you plan to run only
 regional calculations.
 
-| File | Destination on the host |
-| --- | --- |
-| `global_vs30.grd` | `runtime/shakemap/data/global/vs30/global_vs30.grd` |
-| `topo_30sec.grd` | `runtime/shakemap/data/global/topo/topo_30sec.grd` |
+| File | Approximate size | Destination on the host |
+| --- | --- | --- |
+| [`global_vs30.grd`](https://apps.usgs.gov/shakemap_geodata/vs30/global_vs30.grd) | 610 MB | `runtime/shakemap/data/global/vs30/global_vs30.grd` |
+| [`topo_30sec.grd`](https://apps.usgs.gov/shakemap_geodata/topo/topo_30sec.grd) | 250 MB | `runtime/shakemap/data/global/topo/topo_30sec.grd` |
 
-Provisioning creates missing folders, checks each grid's size and SHA-256
-against the project record and reuses valid grids. It refuses to replace
-an invalid file. Finalization checks the mounted grids again inside Docker.
+Download each file using the links above or use your existing copies.
+Create the folders if needed and put each file in the location shown.
+Use regular files and folders without symbolic links.
+A valid file here takes priority over a source path. If the
+grid is missing, the helper copies the source you supply. A failed import
+stops setup without downloading a substitute. Allow 860 MB of free space
+to copy both files. The originals stay in place.
+
+The helper checks file format, size and SHA-256 against the project's
+approved USGS copies. A different grid with the same name will fail.
+If a file fails validation, [check which copy needs attention](#recover-from-an-invalid-grid).
+Finalization checks the mounted grids again inside Docker.
 
 ### Download missing grids
 
-If you're preparing the grids separately, fetch missing files from USGS
-with the command below. Skip this step when using `make install`.
+To have ShakeMap check existing files and download missing ones from USGS,
+run the command below. Skip this step when using `make install`.
 
 ```sh
-make data COMPONENT=shakemap DATA_ACTION=provision
+make data
 ```
 
 Look for `[OK] Both global grids passed validation.` Once both images
-are ready, [start and test ShakeMap](installation-and-operations.md#data-initialization-and-ownership).
+are ready, [test and start ShakeMap](../README.md#stage-3-test-and-start-shakemap).
 
 ### Use files you already have
 
-Choose one of the commands below and replace the example paths. Use the
-same options if you retry. `NO_DOWNLOAD=1` applies only to global grids.
-Image builds and [installation test data](#installation-test-data) can still
-require network access.
+Choose one command and replace the example paths. With both paths supplied,
+the installer skips both grid downloads. Use single quotes if a path contains
+a dollar sign, for example `VS30_SOURCE='/data/$archive/global_vs30.grd'`.
+Repeat the same options on retry.
 
-**For a new installation**, run this in place of plain `make install`.
+**For guided installation**, run this in place of plain `make install`.
+It includes the grid import.
 
 ```sh
-make install NO_DOWNLOAD=1 \
+make install \
   VS30_SOURCE="/path/to/global_vs30.grd" \
   TOPO_SOURCE="/path/to/topo_30sec.grd"
 ```
 
-**To import only the grids**, run this command. It skips builds and startup.
+#### Import only the grids
+
+Use this command for [Stage 2](../README.md#stage-2-prepare-the-shakemap-data) to copy your files.
+Skip it when using `make install`.
 
 ```sh
-make data COMPONENT=shakemap DATA_ACTION=provision NO_DOWNLOAD=1 \
+make data \
   VS30_SOURCE="/path/to/global_vs30.grd" \
   TOPO_SOURCE="/path/to/topo_30sec.grd"
 ```
 
-If you have one grid, supply only its source. Omit `NO_DOWNLOAD=1` to
-allow a download of the other grid if it's missing. `NO_CACHE=1` controls
-Docker build layers and has no effect on grid reuse.
+For either command, you can supply just one path. The helper reuses the other
+grid if valid and downloads it if missing. To check files in place without
+downloading or copying anything, [validate the grids](#validate-the-grids).
+
+Even with both grids available locally, builds and the separate
+[California verification package](#installation-test-data) can still need internet
+access. `NO_CACHE=1` controls Docker build layers and has no effect on grids.
 
 When `make install` reuses a ready ShakeMap service, it skips grid preparation.
 For a deliberate change, [stage a replacement](#replace-an-existing-grid).
+
+If the second grid fails or you press Ctrl+C while preparing it, the helper
+reports the action and path for the first grid. A retry reuses a valid
+installed grid. A staged replacement stays pending.
 
 ### Inspect existing grids
 
 **Optional.** If you're unsure what's already installed, this read-only
 command shows the paths, whether each grid exists and whether it's readable.
-It skips the full checksum check.
+Look for `"staged": true` to find replacements awaiting finalization.
+Inspection skips the full checksum check.
 
 ```sh
-make data COMPONENT=shakemap DATA_ACTION=inspect
+make data DATA_ACTION=inspect
 ```
 
 ### Validate the grids
@@ -95,49 +117,82 @@ an existing installation before finalizing it again. It reads both files in
 full. Skip it after a successful download or import with the helpers above.
 
 ```sh
-make data COMPONENT=shakemap DATA_ACTION=validate
+make data DATA_ACTION=validate
 ```
 
 - **Exit status 0** means both grids match.
-- **On failure**, review the reported path and reason. Check the
-  location and read permissions first. Provisioning leaves an invalid existing
-  file in place. [Replace it deliberately](#replace-an-existing-grid) if needed.
+- **On failure**, check the reported path and read permissions first.
+  If the file itself is invalid, [follow the recovery steps](#recover-from-an-invalid-grid).
 
 For the full JSON report, redirect standard output from the command above.
 The report includes `pinned_integrity_valid` and a `corrective_action` for
 each failed grid.
 
+### Recover from an invalid grid
+
+If the **source file** failed to import, correct its path or supply a valid copy
+and repeat the command. The helper never downloads a substitute for a failed import.
+
+If the **destination file** in [the table above](#global-grids) is corrupt,
+supplying a different source path alone cannot fix it. The installer checks
+the existing file first and leaves it in place.
+
+- **First installation, no service using these files.** After the command exits,
+  move only the confirmed bad file to a safe location outside `runtime/`.
+  Repeat `make install` or `make data` with your local paths.
+  The helper reuses valid grids and fills each missing one from its source
+  or by download. Staging alone cannot fix this retry because the installer
+  checks both grids before finalization.
+- **Existing service.** Leave the active files in place and
+  [stage the replacement](#replace-an-existing-grid).
+
 ### Installation test data
 
-**Automatic by default.** Finalization prepares the test package for the
-image version. It can download files even if you imported both grids locally.
-It reuses a valid package already in place. Keep test grids separate from
-the two global grids and from regional data.
+**Finalization requires a separate California verification package** (about
+12 MB for ShakeMap 4.5.0). It contains test settings and local California data.
+The global test itself uses the South Napa event files in the image and the
+two global grids. It uses no files from this package.
 
-To import the original test downloads yourself, first install the
-[host tools](installation-and-operations.md#host-prerequisites) in the
-active workspace environment. This example uses ShakeMap 4.5.0. For another release, use its
-matching checkout and image version in the destination folder.
+Finalization reuses a valid package or downloads a missing one, even if you
+supplied both global grids. **A package error stops finalization.** On an
+existing installation, ShakeMap has already stopped and any pending grids
+have been activated by then. To avoid a download during maintenance, prepare
+the package before stopping the service. On a new installation you can do
+this before `make install`.
+
+From `pyfinder-deploy`, [activate the workspace environment](installation-and-operations.md#host-prerequisites).
+If the host tools are not installed yet, run `python -m pip install -e ../shakemap-docker`.
+In the same terminal, set these variables. Use the image version without
+the leading `v` and the matching ShakeMap checkout.
 
 ```sh
 test_tool=../shakemap-docker/scripts/prepare-shakemap-verification-data.py
+test_dir=runtime/shakemap/data/test/4.5.0
+```
+
+- **Check an existing package** with `python "$test_tool" validate --destination "$test_dir"`.
+- **Download a missing package** with `python "$test_tool" prepare --destination "$test_dir"`.
+- **Import local source files** by listing the expected paths first.
+
+```sh
 python "$test_tool" list-sources
 ```
 
 Arrange the files under a folder of your choice using each listed `manual_path`.
-Replace `/path/to/test-sources` with that folder. In the same terminal, run the
-import before finalization.
+Replace `/path/to/test-sources` with that folder.
 
 ```sh
-python "$test_tool" prepare --source-dir /path/to/test-sources \
-  --destination runtime/shakemap/data/test/4.5.0
+python "$test_tool" prepare --source-dir "/path/to/test-sources" \
+  --destination "$test_dir"
 ```
 
-After a successful import, resume [installation](../README.md).
-For troubleshooting only, you can check an existing package directly with
-`python "$test_tool" validate --destination runtime/shakemap/data/test/4.5.0`.
-Preserve incompatible packages separately. Renaming an older release does not
-make it compatible.
+Keep `--destination` even if an older package README omits it. Otherwise the
+helper uses `runtime/shakemap/data/test/v4.5.0` in the ShakeMap checkout
+instead of this deployment's `test/4.5.0`. If validation fails, check the
+path and permissions first. The helper leaves invalid packages in place.
+With the service stopped, preserve a confirmed bad package outside `runtime/`
+and repeat preparation. After success, resume [installation](../README.md)
+or planned maintenance.
 
 ## Regional file checklist
 
@@ -278,19 +333,28 @@ Use this only for deliberate replacements. Save any existing files you need
 first. Staging writes checked copies beside the active grids, for example
 `.global_vs30.grd.staged`. Staging again can replace an earlier staged copy.
 
-- **Download both replacements** with `make data COMPONENT=shakemap DATA_ACTION=stage`.
-- **Use local replacements** with the [component import command](#use-files-you-already-have).
-  Change `provision` to `stage`, keep `NO_DOWNLOAD=1` and include only the
-  source options for the grids you want to replace.
+- **Download both replacements** with `make data DATA_ACTION=stage`.
+- **Use local replacements** by adding `DATA_ACTION=stage` to the
+  [command for copying files](#import-only-the-grids). Supply only the grids you want to replace.
+  With a local source, staging leaves the other grid alone.
 
-Review all staged files before proceeding. Validation checks the active grids
-until finalization activates the replacements.
+[Inspect the grids](#inspect-existing-grids) before finalizing, especially
+after Ctrl+C. Finalization activates **all** pending replacements, including
+one left from an earlier command. The `validate` command checks only active
+grids.
 
-> **Before finalizing again**, stop incoming submissions and wait for accepted
-> jobs to finish. Never run `make verify-native` during finalization.
-> Finalization can replace the service container, activates
-> staged grids and archives the preceding test calculation. A later failure
-> can leave the service unavailable with the new grids already installed.
+To decline a pending replacement, wait until no data command, install
+or finalization is running. Move only the unwanted hidden file
+(`.global_vs30.grd.staged` or `.topo_30sec.grd.staged`) to a safe location
+outside `runtime/`. Inspect again and confirm `"staged": false` for that grid.
+Leave the files unchanged during installation and finalization. If the
+installer reports a change, inspect the files and repeat the command after review.
+
+> **Before finalizing again**, [stop a running deployment safely](installation-and-operations.md#stop-and-restart)
+> with `make stop`. Keep PyFinder stopped. Finalization controls ShakeMap
+> alone. It can replace the container, activates staged grids and archives
+> the preceding test. A later failure can leave ShakeMap unavailable with
+> the new grids already installed. Never run `make verify-native` at the same time.
 
 Run `make finalize COMPONENT=shakemap` when ready. It checks the newly active
 grids. After it succeeds, recheck affected profiles before

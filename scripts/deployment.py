@@ -24,6 +24,8 @@ CONTAINER_RUNTIME = "/runtime"
 LEGACY_RUNTIME = "/home/sysop/runtime"
 INPUT_TARGET = f"{CONTAINER_RUNTIME}/shakemap/data/inputs"
 INPUT_KEY = "PYFINDER_SHAKEMAP_INPUT_DIRECTORY"
+NETWORK = "pyfinder-shakemap"
+SERVICE_URL = "http://shakemap-docker:9010"
 CONFIGURED_APPLICATION_KEYS = (
     "PYFINDER_SHAKEMAP_ENABLED",
     "PYFINDER_SHAKEMAP_URL",
@@ -41,7 +43,7 @@ KEYS = set(CONFIGURED_APPLICATION_KEYS) | {
 STEPS = {
     1: "Prepare the workspace",
     2: "Configure the connection",
-    3: "Build and start ShakeMap",
+    3: "Build the images, prepare the grids and start ShakeMap",
     4: "Check before going live",
     5: "Start and verify PyFinder",
 }
@@ -459,14 +461,8 @@ def setup_guidance(destination, existing):
             "  (cd ../pyfinder && pwd -P)\n"
             "SHAKEMAP_REPOSITORY\n"
             "  (cd ../shakemap-docker && pwd -P)\n"
-            "PYFINDER_SHAKEMAP_URL\n"
-            "  Docker Desktop uses http://host.docker.internal:9010\n"
-            "  Linux Docker Engine (root-managed, default IPv4 bridge)\n"
-            "  Get the host gateway with this command.\n"
-            "  docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'\n"
-            "  If it prints 172.17.0.1, use http://172.17.0.1:9010.\n"
-            "  Use your SHAKEMAP_PORT if different. For rootless or custom networks,\n"
-            "  see docs/installation-and-operations.md#choose-the-shakemap-url."
+            f"PYFINDER_SHAKEMAP_URL={SERVICE_URL}\n"
+            "  SHAKEMAP_PORT changes only the port on the Docker host."
         )
     else:
         progress("Review the saved paths and ShakeMap URL if your setup has changed.")
@@ -477,9 +473,12 @@ def setup_guidance(destination, existing):
     elif existing and existing.get("PYFINDER_SHAKEMAP_ENABLED") == "true":
         next_step("For upgrades or restarts, see docs/installation-and-operations.md.")
     else:
-        next_step("For a first installation, keep PYFINDER_SHAKEMAP_ENABLED=false.",
-                  "Save deployment.env and continue with the guided installation.",
-                  "make install")
+        next_step("Keep PYFINDER_SHAKEMAP_ENABLED=false and save deployment.env.",
+                  "For a new installation, choose one method.",
+                  "To let the installer run all three stages, use",
+                  "make install",
+                  "To run one stage at a time, start with",
+                  "make build COMPONENT=pyfinder")
         if existing is not None:
             progress("  For upgrades, see docs/installation-and-operations.md.")
 
@@ -503,7 +502,7 @@ def inspect(resource, name):
         raise DeploymentError("Docker inspection returned an unexpected response") from exc
 
 
-def container_problems(settings, component, image, container):
+def container_problems(settings, component, image, container, *, for_stop=False):
     """Share canonical deployment wiring checks between verify and check."""
     problems = []
     if not image.get("Id") or container.get("Image") != image["Id"]:
@@ -524,6 +523,15 @@ def container_problems(settings, component, image, container):
     # The service advertises the host path to clients, even though it reads
     # the same files under /runtime. Reject missing or ambiguous settings.
     actual = container.get("Config", {}).get("Env") or []
+    host = container.get("HostConfig") or {}
+    network = container.get("NetworkSettings") or {}
+    # Keep the old port rule available only to drain an existing deployment.
+    # An exposed service must never pass a start or readiness check.
+    legacy = for_stop and host.get("NetworkMode") in ("default", "bridge")
+    needs_bridge = component == "shakemap" or settings["PYFINDER_SHAKEMAP_ENABLED"] == "true"
+    if needs_bridge and not legacy and (host.get("NetworkMode") != NETWORK
+                                        or set(network.get("Networks") or {}) != {NETWORK}):
+        problems.append(f"expected only the {NETWORK} network. See docs/installation-and-operations.md#network-upgrade")
     if component == "shakemap":
         expected_env = {
             "RUNTIME_ROOT": CONTAINER_RUNTIME,
@@ -534,17 +542,24 @@ def container_problems(settings, component, image, container):
         # Match ShakeMap's fixed publish rule. For a running service, Docker
         # also reports the effective mapping for each listening address.
         port = settings["SHAKEMAP_PORT"]
-        bindings = container.get("HostConfig", {}).get("PortBindings")
-        if bindings != {"9010/tcp": [{"HostIp": "", "HostPort": port}]}:
-            problems.append("ShakeMap port binding differs from SHAKEMAP_PORT")
+        bindings = host.get("PortBindings")
+        expected = [{"HostIp": "" if legacy else "127.0.0.1", "HostPort": port}]
+        if bindings != {"9010/tcp": expected}:
+            problems.append("unexpected ShakeMap port binding. See docs/installation-and-operations.md#network-upgrade")
         if container.get("State", {}).get("Running") is True:
-            published = container.get("NetworkSettings", {}).get("Ports") or {}
-            addresses = published.get("9010/tcp")
-            if not addresses or any(item.get("HostPort") != port for item in addresses):
-                problems.append("ShakeMap is not publishing 9010/tcp on SHAKEMAP_PORT")
+            addresses = (network.get("Ports") or {}).get("9010/tcp")
+            if legacy:
+                valid = addresses and all(item.get("HostPort") == port and item.get("HostIp")
+                                          in ("0.0.0.0", "::") for item in addresses)
+            else:
+                valid = addresses == expected
+            if not valid:
+                problems.append("unexpected published ShakeMap address or port")
     else:
         caller = environment(settings)
         expected_env = {key: caller.get(key) for key in (*APPLICATION_KEYS, *OPTIONAL_KEYS)}
+        if settings["PYFINDER_SHAKEMAP_ENABLED"] == "true":
+            expected_env["SHAKEMAP_SHARED_RUNTIME_ROOT"] = str(runtime)
     for key, value in expected_env.items():
         entries = [item for item in actual if item.startswith(key + "=")]
         required = [f"{key}={value}"] if value is not None else []
@@ -553,16 +568,16 @@ def container_problems(settings, component, image, container):
     return problems
 
 
-def require_container(settings, component, image_name, container_name):
+def require_container(settings, component, image_name, container_name, *, for_stop=False):
     """Check the actual owner even if another service answers the HTTP port."""
     image = inspect("image", image_name)
     container = inspect("container", container_name)
     if container.get("State", {}).get("Running") is not True:
         raise DeploymentError(f"{container_name}: canonical container is not running")
-    problems = container_problems(settings, component, image, container)
+    problems = container_problems(settings, component, image, container, for_stop=for_stop)
     if problems:
         raise DeploymentError(f"{container_name}: {problems[0]}")
-    return image["Id"]
+    return container
 
 
 def service_configuration_problems(configuration, image_id, maximum):
@@ -581,13 +596,24 @@ def service_configuration_problems(configuration, image_id, maximum):
     return problems
 
 
-def require_shakemap_container(settings):
-    return require_container(settings, "shakemap", "shakemap-docker:latest", "shakemap-docker")
+def require_shakemap_container(settings, *, for_stop=False):
+    service = require_container(settings, "shakemap", "shakemap-docker:latest", "shakemap-docker",
+                                for_stop=for_stop)
+    if not for_stop:
+        bridge = inspect("network", NETWORK)
+        members = bridge.get("Containers") or {}
+        if (bridge.get("Driver") != "bridge" or bridge.get("Internal") is not False
+                or (bridge.get("Labels") or {}).get(NETWORK) != "true"
+                or service.get("Id") not in members
+                or any(item.get("Name") not in {"shakemap-docker", "pyfinder-docker"}
+                       for item in members.values())):
+            raise DeploymentError(f"Check the owner and connected containers of {NETWORK}.")
+    return service["Image"]
 
 
-def require_shakemap(settings):
+def require_shakemap(settings, *, for_stop=False):
     """Check the service before either starting or verifying the live caller."""
-    image_id = require_shakemap_container(settings)
+    image_id = require_shakemap_container(settings, for_stop=for_stop)
     host_url = f"http://127.0.0.1:{settings['SHAKEMAP_PORT']}"
     health = get_json(host_url + "/healthz")
     if not isinstance(health, dict) or health.get("ready") is not True:
@@ -600,28 +626,50 @@ def require_shakemap(settings):
             "ShakeMap /config differs from this deployment for " + ", ".join(problems)
             + ". Check the service port and running container before starting PyFinder."
         )
-    return host_url
+    return host_url, image_id
+
+
+def check_running_caller(settings, image_id):
+    """Use the installed client and the running container's own environment."""
+    caller = require_container(settings, "pyfinder", "pyfinder:dev", "pyfinder-docker")
+    if settings["PYFINDER_SHAKEMAP_ENABLED"] != "true":
+        progress("  ShakeMap integration is disabled. Skipped the PyFinder connection check.")
+        return
+    program = """
+import json, os
+from pyfinder.services.shakemap_client import ShakeMapClient
+client = ShakeMapClient(os.environ["PYFINDER_SHAKEMAP_URL"],
+                        timeout=min(10, float(os.environ["PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS"])))
+health, configuration = client.check_readiness(shared_runtime=os.environ["SHAKEMAP_SHARED_RUNTIME_ROOT"])
+print(json.dumps(configuration))
+"""
+    try:
+        # A custom URL needs three requests of up to 10 seconds each, plus exec overhead.
+        reply = run(["docker", "exec", caller["Id"], "/opt/python-3.12/bin/python3.12", "-IB", "-c", program],
+                    cwd=ROOT, capture=True, timeout=40)
+        problems = service_configuration_problems(json.loads(reply), image_id, settings["SHAKEMAP_MAX_CONCURRENT"])
+    except (DeploymentError, ValueError) as error:
+        raise DeploymentError("Cannot confirm ShakeMap readiness from PyFinder. "
+                              "Check the container network and PYFINDER_SHAKEMAP_URL.") from error
+    if problems:
+        raise DeploymentError("PyFinder reaches a different ShakeMap deployment. Check " + ", ".join(problems))
+    progress("[OK] PyFinder can reach the expected ShakeMap service.")
 
 
 def preflight(settings, *, show_log_hint=True):
-    """Inspect wiring only; do not run native verification or start processes."""
+    """Verify the running pair without submitting a calculation."""
     runtime = service_runtime()
     absolute_directory(str(runtime / "shakemap/data/inputs"), "Shared ShakeMap inputs")
     for name in ("state", "logs", "runs", "playbacks"):
         absolute_directory(str(PYFINDER_RUNTIME / "pyfinder" / name), "PyFinder runtime")
 
-    host_url = require_shakemap(settings)
+    host_url, image_id = require_shakemap(settings)
     configurations = get_json(host_url + "/configurations")
     if not isinstance(configurations, dict) or not isinstance(configurations.get("configurations"), list):
         raise DeploymentError("ShakeMap configuration inventory is unavailable; no fallback is applied")
 
-    require_container(settings, "pyfinder", "pyfinder:dev", "pyfinder-docker")
-
-    progress(
-        "[OK] Both containers are running. Images, mounts and settings match.\n"
-        "  This host check does not test PyFinder connectivity, write access,\n"
-        "  installed modules or calculations."
-    )
+    check_running_caller(settings, image_id)
+    progress("[OK] Both containers are running. Images, mounts, network and settings match.")
     if show_log_hint:
         next_step(
             "Check the EMSC listener log for this run.",
@@ -719,7 +767,8 @@ def reset_scheduler():
 
 def component_hint(action):
     if action == "data":
-        return ("To list grids, use COMPONENT=shakemap DATA_ACTION=inspect with Make\n"
+        return ("Use make data to prepare the ShakeMap grids.\n"
+                "To list files without downloading, use make data DATA_ACTION=inspect\n"
                 "or --component shakemap --data-action inspect with the script.")
     if action == "finalize":
         return "Finalization requires COMPONENT=shakemap (--component shakemap)."
@@ -775,9 +824,7 @@ def prepare_data(settings, action):
             if value:
                 # The helper runs in the ShakeMap checkout, not the caller's cwd.
                 arguments.extend(["--" + name.lower().replace("_", "-"), str(Path(value).absolute())])
-        if option("NO_DOWNLOAD"):
-            arguments.append("--no-download")
-    progress(f"Global grids ({action})...")
+    progress("Preparing the ShakeMap grids..." if action == "provision" else f"Global grids ({action})...")
     helper(settings, "shakemap", "manage-shakemap-data.sh", arguments)
 
 
@@ -793,9 +840,13 @@ def finalize_service(settings, *, default_config=True):
         ) from error
     if not image.strip():
         first_install = (
-            "make build COMPONENT=shakemap\nmake finalize COMPONENT=shakemap"
+            "make build COMPONENT=shakemap\n"
+            "Put your grids in the folders listed in docs/data-preparation.md or download missing files with\n"
+            "make data\n"
+            "make finalize COMPONENT=shakemap"
             if default_config else
-            "Use the build and finalize scripts with --component shakemap and the same --config."
+            "Use the build, data (--data-action provision) and finalize scripts "
+            "with --component shakemap and the same --config."
         )
         raise DeploymentError(
             "Missing image tag shakemap-docker:latest. Finalization can replace a container.\n"
@@ -803,13 +854,13 @@ def finalize_service(settings, *, default_config=True):
             "docs/installation-and-operations.md#upgrade-shakemap\n"
             f"First installation only\n{first_install}"
         )
-    progress(f"Publishing ShakeMap on port {settings['SHAKEMAP_PORT']} and running the global test...")
+    progress(f"Running the global test before starting ShakeMap on port {settings['SHAKEMAP_PORT']}...")
     helper(settings, "shakemap", "finalize-shakemap.sh", service_arguments(settings))
     progress("\n[OK] ShakeMap is running. The global test passed.")
 
 
 
-def start_caller(settings, *, launch_notice=None):
+def start_caller(settings, *, guided=False, default_config=True):
     if settings["PYFINDER_SHAKEMAP_ENABLED"] != "true" or not settings["PYFINDER_SHAKEMAP_URL"]:
         raise DeploymentError(
             "Set PYFINDER_SHAKEMAP_URL in the selected file. Complete the checks\n"
@@ -818,17 +869,19 @@ def start_caller(settings, *, launch_notice=None):
             "scripts/README.md#alternate-settings."
         )
     absolute_directory(str(service_runtime() / "shakemap/data/inputs"), "Shared ShakeMap inputs")
-    require_shakemap(settings)
+    _, image_id = require_shakemap(settings)
     # The common parent bind already exposes these inputs to the caller.
     # Its component helper retains ownership of image/env compatibility
     # and lifecycle; do not require an invented second mount interface.
     progress("Starting PyFinder. Overdue work may resume.")
     if settings.get("PYFINDER_ALERT_CONFIG") != "":
         progress("  Pending email may be sent.")
-    # Guided startup already covers activation and the later listener check.
-    # A direct start can only launch PyFinder after the checks above pass.
-    with launch_notice or nullcontext():
+    # Guided startup verifies the caller after the listener has connected.
+    # The direct component command has no later verification step.
+    with nullcontext() if guided else startup_notice(default_config=default_config):
         helper(settings, "pyfinder", "pyfinder", ["continuous"])
+        if not guided:
+            check_running_caller(settings, image_id)
         progress("\n[OK] The PyFinder start command succeeded.")
 
 
@@ -898,9 +951,11 @@ def dispatch(args):
         build_image(settings, component)
         if component == "shakemap":
             guide(
-                "To download missing global grids and check both files, run",
-                "make data COMPONENT=shakemap DATA_ACTION=provision",
-                "To import local copies, see docs/data-preparation.md.",
+                "Put your two grids in the folders listed in docs/data-preparation.md.",
+                "To check existing files and download any missing ones, run",
+                "make data",
+                "To copy files from another folder instead, use your own paths with",
+                'make data VS30_SOURCE="/path/to/global_vs30.grd" TOPO_SOURCE="/path/to/topo_30sec.grd"',
             )
         else:
             guide(
@@ -914,12 +969,12 @@ def dispatch(args):
         prepare_data(settings, args.data_action)
         if args.data_action in {"provision", "validate"}:
             progress("\n[OK] Both global grids passed validation.")
-            progress("  Finalization publishes the service and activates staged grids.")
-            progress("  Before repeating, pause submissions, drain jobs and save any")
-            progress("  needed container-only files. See docs/installation-and-operations.md.")
+            progress("  Stage 3 applies pending grid replacements before testing ShakeMap.")
+            progress("  For an existing installation, let jobs finish, stop PyFinder and save")
+            progress("  any files kept only in the container. See docs/installation-and-operations.md.")
             guide(
-                f"First install only. After both builds, check who can reach port {settings['SHAKEMAP_PORT']}.",
-                "Then start ShakeMap and run the global test.",
+                f"First install only. After both builds, ShakeMap will use 127.0.0.1:{settings['SHAKEMAP_PORT']}.",
+                "Run the global test and start ShakeMap.",
                 "make finalize COMPONENT=shakemap",
             )
         elif args.data_action == "stage":
@@ -932,9 +987,9 @@ def dispatch(args):
             progress("\n[OK] Inspected grid locations. Checksums were not tested.")
             guide(
                 "To check existing grids, run",
-                "make data COMPONENT=shakemap DATA_ACTION=validate",
+                "make data DATA_ACTION=validate",
                 "To download missing grids, run",
-                "make data COMPONENT=shakemap DATA_ACTION=provision",
+                "make data",
                 "To import local copies, see docs/data-preparation.md.",
             )
     elif args.action == "finalize":
@@ -957,7 +1012,7 @@ def dispatch(args):
             guide("If PyFinder is running, check both containers with make verify.",
                   "If PyFinder is offline, review the queue with make check.")
         else:
-            start_caller(settings, launch_notice=startup_notice(default_config=default_config))
+            start_caller(settings, default_config=default_config)
             guide("Check both running containers.", "make verify")
     elif args.action == "verify":
         if not args.live:
@@ -1039,6 +1094,9 @@ def main():
     try:
         # Each action owns its report. In particular, do not decorate JSON.
         return dispatch(args)
+    except KeyboardInterrupt:
+        print("Deployment command interrupted.", file=sys.stderr)
+        return 130
     except DeploymentError as exc:
         failure(exc)
         return 1

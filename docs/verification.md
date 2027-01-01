@@ -44,7 +44,18 @@ is missing, follow [installation recovery](installation-and-operations.md#retry-
 - **First start.** The installer checks the PyFinder image and connection
   again. It temporarily disables integration for both checks.
 - **[Restart](installation-and-operations.md#stop-and-restart).** The installer
-  reuses the stopped PyFinder container and skips those two checks.
+  reuses the stopped PyFinder container. It checks the image, mounts, network
+  and saved settings without creating another PyFinder container.
+
+The launcher refuses an older PyFinder image that lacks startup checks.
+Follow the [caller upgrade](installation-and-operations.md#upgrade-the-caller)
+if you need to rebuild it.
+
+When integration is enabled, PyFinder checks readiness and the shared host
+directory from inside its container before starting the EMSC listener or
+opening the scheduler database. A custom URL must also match the bridge
+service's image ID and concurrency limit. If the connection check fails,
+PyFinder exits. Check `docker logs pyfinder-docker` before retrying.
 
 Review the queue and warnings before confirming with `START`. Approval can
 enable integration in `deployment.env` and resume scheduled work.
@@ -68,7 +79,7 @@ installation starts with an empty queue and email disabled.
 | PyFinder absent for installation or stopped for restart | Expected at this step. Check for other problems, especially a stale image or incorrect mounts. |
 | PyFinder source settings blocked | Read the detailed reason. Only disabled integration is expected during the temporary checks. Correct other settings errors first. |
 | ShakeMap unavailable, invalid global data, failed image check or failed connection | Fix the reported problem and repeat the affected check before startup. |
-| Missing or unverified regional files or models | You can finish global setup. Use the [profile findings](data-preparation.md#check-what-shakemap-already-has) to identify any gaps and test the regions you plan to use. |
+| Missing or unverified regional files or models | You can finish global setup. PyFinder still tries matching profiles and global recovery can fail. Before `START`, [resolve findings](data-preparation.md#check-what-shakemap-already-has) and [test the regions you rely on](#check-a-regional-calculation). |
 | Overdue pending work | PyFinder resumes it at startup. Decide whether it should run. Preserve the queue while reviewing it. |
 | Jobs still marked `processing` after shutdown | Check those jobs before starting PyFinder. Startup marks abandoned jobs as failed. |
 | Queue state unknown | Check for an active process or unfinished database writes. Resolve the uncertainty before resuming. |
@@ -111,7 +122,8 @@ cleanup fails. Treat this as a failed check.
 Keep integration disabled, ShakeMap running and the `pyfinder-docker` name
 free. A temporary PyFinder container
 tests the [configured address](installation-and-operations.md#choose-the-shakemap-url).
-It uses the same user (`1000:1000`) and shared storage as the live application.
+It uses the same `pyfinder-shakemap` network, user (`1000:1000`) and shared
+storage as the live application.
 A successful request from the host alone cannot confirm this connection.
 
 ```sh
@@ -121,9 +133,12 @@ make verify-caller
 Look for `[OK] PyFinder reached ShakeMap and shared the input files.`
 
 The check covers installed modules, service readiness and the profile list.
-It compares the service's image ID, shared host directory and concurrency
-limit with this deployment. It also creates and removes temporary files in
-two places.
+Like startup, it needs access to `http://shakemap-docker:9010` even when
+you set a custom URL. Both addresses must report the same image ID, shared
+host directory and concurrency limit. The check also compares these values
+with this deployment.
+
+The check creates and removes temporary files in two places.
 
 - In `runtime/pyfinder/` and its `state`, `logs`, `playbacks` and `runs`
   folders, it tests whether the container user can create files.
@@ -223,16 +238,25 @@ EMSC connection in the listener log, then checks the running deployment.
 **A failed check can leave PyFinder live.** Check `make status` and the logs
 before retrying. An already running PyFinder gets only the deployment check.
 
-**Check both containers.** This command reads the images, mounts, settings,
-service readiness and configuration list.
+**Check both containers.** This command checks the images, mounts, settings,
+network and loopback port. With integration enabled it also runs the installed
+client inside PyFinder to read `/healthz` and `/config`. It applies the same
+[connection checks](#check-the-shakemap-connection) to the configured URL
+and the Docker address, including the comparison with the host.
 
 ```sh
 make verify
 ```
 
-Look for `[OK] Both containers are running. Images, mounts and settings match.`
-This check starts no containers and runs no earthquake calculations. Check
-the EMSC connection separately.
+Expect these messages with integration enabled.
+
+```text
+[OK] PyFinder can reach the expected ShakeMap service.
+[OK] Both containers are running. Images, mounts, network and settings match.
+```
+
+The check submits no calculations and leaves running processes in place.
+Check the EMSC connection separately.
 
 **Check the EMSC listener.** Read the latest log entries.
 
@@ -265,7 +289,7 @@ These checks cannot establish that an actual calculation will succeed.
 ### Run one representative calculation
 
 - Replace `my_shakemap` with the name of the profile you just checked.
-- The commands use `http://localhost:9010` on the host. For a different
+- The commands use `http://127.0.0.1:9010` on the host. For a different
   address, add `--url http://127.0.0.1:19010` immediately after `shake-in-docker`
   in each command, using your actual host and port.
 - Choose an unused calculation ID. The name `regional-test-001` is an example.
@@ -418,7 +442,10 @@ the container, then tests the running service with a global calculation. It
 requires a running, finalized ShakeMap service. Host PyFinder and ParamWS
 are unnecessary.
 
-> **Plan for interruption.** Pause submissions and let jobs finish first.
+> **Plan for interruption.** Stop external submissions and let jobs finish.
+> If PyFinder is running, follow the [planned stop precautions](installation-and-operations.md#stop-and-restart)
+> and stop only PyFinder with `make stop COMPONENT=pyfinder` after checking
+> container ownership. Keep ShakeMap running for the recheck.
 > Never run this alongside `make install` or `make finalize COMPONENT=shakemap`.
 > The recheck archives the preceding test. A failure
 > during container or service checks can mark ShakeMap unavailable and stop it.
@@ -437,7 +464,9 @@ After installation succeeds, run the recheck from `pyfinder-deploy`.
 make verify-native
 ```
 
-Require exit status 0 for the full recheck. If the service stops or becomes
+Require exit status 0 for the full recheck. If you stopped PyFinder,
+[review the queue and resume it](installation-and-operations.md#start-live-processing)
+after success. If the service stops or becomes
 unavailable, [inspect the logs](installation-and-operations.md#logs-and-troubleshooting),
 correct the reported error and repeat [finalization](installation-and-operations.md#data-initialization-and-ownership).
 

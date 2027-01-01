@@ -11,7 +11,7 @@ names and image tags. Pause other changes to those resources and files while you
 | Change defaults | [Paths and network](#settings-and-connectivity), [email and result history](#overwrite-and-email-settings) |
 | Resume after an error | [Retry installation](#retry-an-installation), [logs](#logs-and-troubleshooting) or [permissions](#fix-permission-errors) |
 | Manage services | [Start](#start-live-processing), [stop and restart](#stop-and-restart) or [clean up Docker resources](#clean-up-docker-resources) |
-| Update a deployment | [PyFinder](#upgrade-the-caller), [ShakeMap](#upgrade-shakemap) or [older mounts](#upgrade-both-container-mounts) |
+| Update a deployment | [Network upgrade](#network-upgrade), [PyFinder](#upgrade-the-caller), [ShakeMap](#upgrade-shakemap) or [older mounts](#upgrade-both-container-mounts) |
 | Prepare data or test a calculation | [Data](data-preparation.md), [coverage](#regional-configuration), [verification](verification.md) or [playback](#real-playback) |
 | Run individual steps | [Component commands and options](../scripts/README.md) |
 
@@ -100,15 +100,15 @@ stopped PyFinder container can make the standalone check report `BLOCKED`
 before startup. [Review the other findings](verification.md#before-activation)
 before continuing. Keep your settings and data in place.
 
-On a retry, repeat any [local grid options](data-preparation.md#use-files-you-already-have)
-such as `NO_DOWNLOAD=1`, `VS30_SOURCE` and `TOPO_SOURCE`. The installer
-doesn't save them. If you used `EVIDENCE` and a report was created, choose
+When retrying grid preparation, repeat any [local grid paths](data-preparation.md#use-files-you-already-have)
+you supplied with `VS30_SOURCE` or `TOPO_SOURCE`. The installer doesn't
+save them. If you used `EVIDENCE` and a report was created, choose
 a [new path](verification.md#find-the-report).
 
 | What you find | How to proceed |
 | --- | --- |
 | Neither container exists | Fix the reported build, [settings](#settings-and-connectivity), [data](data-preparation.md) or [permission](#fix-permission-errors) issue and rerun `make install`. It can reuse cached builds and valid grids. |
-| ShakeMap is ready and PyFinder is absent | Correct the error and repeat `make install`. It skips builds, host tool installation, data preparation and finalization. It repeats the PyFinder checks. If the PyFinder image needs rebuilding, run `make build COMPONENT=pyfinder` first. |
+| ShakeMap is ready and PyFinder is absent | Correct the error and repeat `make install`. Expect `Using the existing ready ShakeMap service.` and the PyFinder checks. It skips builds, host tool installation, grid imports and finalization. If the PyFinder image needs rebuilding, run `make build COMPONENT=pyfinder` first. |
 | ShakeMap is stopped and PyFinder is stopped or absent | If finalization succeeded and the settings are unchanged, use `make start`. If finalization failed, see below. |
 | PyFinder exists but ShakeMap is missing, or PyFinder is running alone | For a previously finalized service with the same image, runtime and settings, run `make start COMPONENT=shakemap`. This can recreate a missing container. Once ready, run `make start`. If readiness cannot be confirmed, review finalization below. |
 | PyFinder exists and ShakeMap is ready | `make install` refuses to replace PyFinder. Use [restart](#stop-and-restart) for unchanged settings or [upgrade PyFinder](#upgrade-the-caller) for a replacement. |
@@ -127,13 +127,15 @@ Run `make start` in a terminal. What happens depends on PyFinder's state.
 | PyFinder container | What `make start` does |
 | --- | --- |
 | Missing | Checks the image and connection again in temporary containers. |
-| Stopped | Checks the existing container against the saved settings. |
-| Running | Checks the current deployment. It skips the restart and new listener check. |
+| Stopped | Checks the saved settings and network. After approval, PyFinder checks ShakeMap before it opens the queue. |
+| Running | Checks the connection from the running PyFinder container. Leaves the listener running and skips the new listener check. |
 
 Before launching PyFinder, the command restarts a stopped, finalized
 ShakeMap service if needed. It checks readiness and reviews the queue.
 
-1. Review overdue work, email policy and warnings. Investigate any remaining
+1. Review overdue work, email policy and warnings. If a required regional
+   profile needs review, leave PyFinder offline and [check that region](verification.md#check-a-regional-calculation).
+   Global recovery can fail. Investigate any remaining
    `processing` rows before restarting. PyFinder marks abandoned rows as
    failed at startup. If the queue cannot be read, check for a writer or
    interrupted database activity. Preserve SQLite sidecar files.
@@ -144,16 +146,19 @@ ShakeMap service if needed. It checks readiness and reviews the queue.
 3. [Confirm the EMSC connection and both containers](../README.md#6-confirm-both-containers-are-running).
    [Verification](verification.md) explains which checks run calculations.
 
-**If startup fails after approval, PyFinder may be live and the setting may
-already be enabled.** Check `make status`, `make verify` and the
-[current listener log](verification.md#after-startup). A connection timeout
-does not stop PyFinder. Use `make stop` if processing should cease.
-Correct any reported error before retrying.
+**If startup fails after approval, check `make status` first.** The setting
+may already be enabled. If PyFinder exited, run `docker logs pyfinder-docker`.
+An unsuccessful ShakeMap check at process startup prevents the listener and
+scheduler from starting. If a later check fails, PyFinder may already be live.
+Run `make verify` and check the [current listener log](verification.md#after-startup).
+Use `make stop` if processing should cease.
 
 ## Stop and restart
 
-**Before planned maintenance**, pause new submissions where possible.
-Let playback and other in-container commands finish. Check the
+**Before planned maintenance**, stop external clients and scheduled scripts
+from submitting work. Let playback and other in-container commands finish.
+PyFinder has no separate pause command. Its EMSC listener can receive alerts
+and its scheduler can start due jobs until shutdown begins. Check the
 [PyFinder logs](#logs-and-troubleshooting) for unfinished calculations,
 result collection and deliveries. Check ShakeMap's queue while the service
 is running, using your configured host port.
@@ -162,7 +167,8 @@ is running, using your configured host port.
 shake-in-docker --url http://127.0.0.1:9010 queue
 ```
 
-Run `make stop` when work has finished. It stops PyFinder first. If
+When `capacity.queued` and `capacity.running` are both zero and PyFinder
+has finished its work, run `make stop`. It stops PyFinder first. If
 PyFinder has yet to record a final ShakeMap result, it can mark the local
 run failed with an `INTERRUPTED` outcome. A later ShakeMap success does
 not reopen that run. Shutdown can also send pending email if configured.
@@ -177,6 +183,38 @@ To resume, [run `make start`](#start-live-processing).
 select by Docker name and skip the checkout and queue checks. Verify the
 Docker host, container and mounts first. The individual PyFinder stop also
 uses Docker's normal timeout and skips the playback check.
+
+### Check for unfinished work before replacement
+
+After PyFinder stops, run `make check` and read the **PyFinder queue** result.
+Stopped containers can make the overall check report `BLOCKED`. The check
+skips a running scheduler and only counts jobs once it can read the database.
+Investigate any `processing` rows or unknown queue state. Keep future schedules
+and review overdue work before restarting.
+
+An empty ShakeMap queue alone cannot confirm PyFinder saved every result.
+Before removing containers or changing the URL, review the
+[shutdown logs](#logs-and-troubleshooting) for interruptions. In a consistent
+backup, check `runtime/shakemap/data/inputs/.pyfinder-locks/`. Empty files
+are normal. A nonempty file names the execution and database that still own
+the calculation. Leave these files intact.
+
+For saved work, use a SQLite viewer in read-only mode. Open the backup of
+`runtime/pyfinder/state/scheduled_queries.sqlite3` and any affected playback
+databases under `runtime/pyfinder/state/playbacks/`. Check these tables
+where present.
+
+| Table | Investigate |
+| --- | --- |
+| `shakemap_scheduled_attempts` | Unfinished attempts (`finalized=0`). |
+| `shakemap_submissions` | `submission_state` is `SUBMITTING` or `UNCERTAIN`. For `ACCEPTED`, investigate any `last_error` or missing final result (`details.status` in `observation_json` must be `SUCCESS` or `FAILED`). |
+| `shakemap_evidence_holds` | Any rows. PyFinder could not finish saving a result. |
+| `alert_deliveries` | [Mail](#overwrite-and-email-settings) marked `PENDING`, `SENDING`, `UNKNOWN` or `PARTIAL`. |
+
+Until outstanding work is resolved, **keep the old containers and settings**.
+Prepared requests and accepted jobs are tied to their original URL. Match attempts
+to service logs by calculation ID and recorded sequence. Never guess whether
+an uncertain request was accepted or resubmit it to find out.
 
 ## Clean up Docker resources
 
@@ -211,6 +249,9 @@ place. Check for local edits before pulling. **Keep the deployment checkout
 and its absolute path.** Deleting it for a fresh clone would also delete
 `deployment.env` and `runtime/`, which Git cannot restore.
 
+Before reinstalling, check the saved URL in `deployment.env`. Replace an
+old host gateway with `PYFINDER_SHAKEMAP_URL=http://shakemap-docker:9010`
+and set `PYFINDER_SHAKEMAP_ENABLED=false` until startup review.
 Run `make install` and then `make start` to reuse your settings and data.
 Use `make install NO_CACHE=1` if you also want to skip cached build layers.
 Review staged grid changes and pending work before confirming.
@@ -219,7 +260,7 @@ Review staged grid changes and pending work before confirming.
 
 On first use, `make install` creates `deployment.env` from the
 [template](../deployment.env.example), fills in the sibling checkout paths and
-chooses a ShakeMap URL for Docker Desktop or a standard Linux bridge.
+sets the ShakeMap URL to `http://shakemap-docker:9010` on both Mac and Linux.
 It creates missing PyFinder directories before asking for approval.
 
 If the settings are correct, type **`INSTALL`**. To change them, leave the
@@ -227,21 +268,15 @@ answer blank. The command exits with `[ERROR] Cancelled.` and keeps the
 new settings and folders. Edit `deployment.env`, save it and repeat your
 install command with the same [grid options](data-preparation.md#use-files-you-already-have).
 
-For a network the installer cannot detect, supply the [URL](#choose-the-shakemap-url)
-when creating the file. Replace the example address with your own.
-
-```sh
-make install SHAKEMAP_URL=http://172.17.0.1:9010
-```
-
-If the file already exists, edit it directly. To begin with a blank template
-instead, run `make setup` and fill in the following fields before `make install`.
+If the file already exists, edit it directly. To begin with a blank template,
+run `make setup` and fill in the following fields. Save the file before
+running `make install` or [building the images yourself](../README.md#stage-1-build-pyfinder-and-shakemap).
 
 | Field | Value |
 | --- | --- |
 | `PYFINDER_REPOSITORY` | Output of `(cd ../pyfinder && pwd -P)` |
 | `SHAKEMAP_REPOSITORY` | Output of `(cd ../shakemap-docker && pwd -P)` |
-| `PYFINDER_SHAKEMAP_URL` | Address reachable from PyFinder, including the published port |
+| `PYFINDER_SHAKEMAP_URL` | `http://shakemap-docker:9010` |
 
 Make uses this checkout's `deployment.env` and `runtime/`. For a different
 settings file, use the [component scripts](../scripts/README.md#alternate-settings) with the
@@ -256,53 +291,61 @@ would use `deployment.env`. All settings files share one runtime.
 
 ### Choose the ShakeMap URL
 
-ShakeMap listens on port `9010` inside its container. `SHAKEMAP_PORT` sets the
-port exposed on the host. Set `PYFINDER_SHAKEMAP_URL` to the host address
-**as seen from PyFinder** with that exposed port. Use an HTTP or HTTPS URL
-without credentials, a query or a fragment.
+| Where you run the client | Default address | With `SHAKEMAP_PORT=19010` |
+| --- | --- | --- |
+| PyFinder container | `http://shakemap-docker:9010` | `http://shakemap-docker:9010` |
+| Docker host | `http://127.0.0.1:9010` | `http://127.0.0.1:19010` |
 
-**Docker Desktop.** With the default port of `9010`, fill in just the URL.
+ShakeMap creates the `pyfinder-shakemap` [Docker bridge](https://docs.docker.com/engine/network/drivers/bridge/)
+when it publishes the service. PyFinder uses the container name on that
+bridge and retains outbound access to EMSC and observation providers.
+Keep unrelated containers off the bridge. If its name is already in use,
+inspect `docker network inspect pyfinder-shakemap` and resolve the conflict
+with its owner. If PyFinder is already attached, ShakeMap checks that it
+belongs to this runtime before publishing.
 
-```text
-PYFINDER_SHAKEMAP_URL=http://host.docker.internal:9010
-```
+Keep the default PyFinder URL unless you need another address for the
+same service. Before processing work, PyFinder checks the shared host
+directory and compares a custom URL's image ID and concurrency limit
+with the service on the bridge. Changing the host port requires no
+change to the PyFinder URL.
 
-**Linux Docker Engine with the default IPv4 bridge and a root-managed daemon.**
-Find the host's bridge address.
+The API has no login. Use a trusted Docker host and run host tools on that
+machine. Only the host's IPv4 loopback address is published. Docker
+administrators can still attach containers or arrange forwarding.
+Use Docker Engine 28 or newer for loopback isolation and review any custom
+direct routing. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/).
+
+### Network upgrade
+
+For an existing pair of containers, check `PYFINDER_SHAKEMAP_URL` and
+`SHAKEMAP_PORT` in `deployment.env`. Inspect the saved Docker settings
+even if the containers are stopped.
 
 ```sh
-docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'
+docker container inspect --format '{{.Name}} {{.HostConfig.NetworkMode}} {{json .Mounts}}' pyfinder-docker shakemap-docker
+docker container inspect --format '{{json .HostConfig.PortBindings}}' shakemap-docker
 ```
 
-Copy the returned address into the URL. This example assumes the command
-printed `172.17.0.1` and the host uses the default port.
+Both containers should mount this checkout's `runtime/` at `/runtime`. With
+integration enabled they share `pyfinder-shakemap` and PyFinder normally
+uses `http://shakemap-docker:9010`. ShakeMap should publish
+`9010/tcp` only on `127.0.0.1` at the configured host port. If a mount
+belongs to another checkout, stop here and identify its owner.
 
-```text
-PYFINDER_SHAKEMAP_URL=http://172.17.0.1:9010
-```
-
-**Other networks.** For rootless Docker, custom networking
-or an unexpected bridge result, confirm the reachable address and port with the
-Docker administrator. Check the port binding and firewall. The launcher uses
-Docker's default bridge and adds no hostname mapping on Linux. Do not assume
-`shakemap-docker` resolves by name.
-
-**Docker on a remote machine.** Use a shell on that machine for the workspace
-and deployment commands. Docker mounts the host's local folders, and the
-deployment checks contact the published port at `127.0.0.1`. Changing
-`PYFINDER_SHAKEMAP_URL` alone only changes how PyFinder reaches ShakeMap.
-
-If you set `SHAKEMAP_PORT=19010`, also use `:19010` in the URL. A host command
-such as `shake-in-docker --url http://127.0.0.1:19010 health` can use the local
-Docker host's loopback address. Inside PyFinder, that address points back to
-PyFinder itself.
+For a host gateway URL (such as `host.docker.internal`), the default bridge,
+an all-interface binding (empty `HostIp`, `0.0.0.0` or `::`) or a
+home-directory mount, schedule a maintenance window for the
+[combined upgrade](#upgrade-both-container-mounts). A restart preserves these
+settings. For an unchanged current installation, follow
+[stop and restart](#stop-and-restart).
 
 ### Settings you can leave as supplied
 
 | Setting | Default and when to change it |
 | --- | --- |
 | `SHAKEMAP_MAX_CONCURRENT` | Allows 10 simultaneous calculations. To change the limit, use a positive integer. |
-| `PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS` | Allows 30 seconds per request. To change the timeout, use a positive number of seconds. |
+| `PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS` | Defaults to 30 seconds per request. Use a positive number. PyFinder startup, `make verify-caller` and `make verify` cap this timeout at 10 seconds per readiness request. |
 
 Leave `PYFINDER_SHAKEMAP_ENABLED=false` in a new installation.
 [Guided startup](#start-live-processing) enables integration after confirmation.
@@ -395,10 +438,11 @@ to avoid duplicate delivery. The retry command refuses these outcomes.
 
 ## Data, initialization and ownership
 
-`make install` installs the ShakeMap tools into the workspace environment
-if needed. It builds both images, reuses valid global grids and downloads
-missing ones. You can [provide local copies](data-preparation.md#use-files-you-already-have).
-Finalization prepares separate test data, copies missing regional profiles,
+`make install` shows the planned action and size for each global grid before
+approval. [Supply local copies](data-preparation.md#use-files-you-already-have)
+or allow the installer to download missing grids. It installs the host tools
+if needed, builds both images and checks the selected files.
+Finalization prepares the [California verification package](data-preparation.md#installation-test-data), copies missing regional profiles,
 checks the grids inside ShakeMap and runs a global calculation. Successful
 finalization leaves the service running on the published port.
 
@@ -423,8 +467,11 @@ and its `state/`, `logs/`, `runs/` and `playbacks/` directories.
 Check access to existing databases and nested logs separately.
 [Fix any access errors](#fix-permission-errors) before starting PyFinder.
 
-**Before repeating finalization**, pause new submissions and
-[let accepted work finish](#stop-and-restart). Check `docker diff shakemap-docker`
+**Before repeating finalization**, [check the verification package](data-preparation.md#installation-test-data)
+if you need to avoid a download during downtime. For a running deployment,
+[let work finish and run `make stop`](#stop-and-restart). Keep PyFinder
+stopped until finalization and the checks for your regions succeed.
+If the ShakeMap container exists, check `docker diff shakemap-docker`
 and save any needed files that exist only in that container. Finalization may
 remove and replace the container. It archives the previous test result, activates any
 [staged grids](data-preparation.md#replace-an-existing-grid), prepares directories
@@ -435,8 +482,11 @@ make finalize COMPONENT=shakemap
 ```
 
 Success leaves ShakeMap running. A failure can leave it stopped or unavailable.
-Correct the reported problem and repeat the failed step. For an already
-finalized installation with unchanged settings, use the [restart procedure](#stop-and-restart).
+Correct the reported problem and repeat the failed step. After success,
+[check affected profiles](verification.md#check-a-regional-calculation)
+and [resume PyFinder](#start-live-processing) when ready. For a routine
+[restart](#stop-and-restart) with unchanged images, data and settings,
+skip finalization.
 
 ### Fix permission errors
 
@@ -549,21 +599,20 @@ Test the profile and a representative calculation before using the model live.
 
 ## Upgrade both container mounts
 
-Use this procedure once if an existing installation mounts the runtime in a
-container user's home. A restart preserves the old mounts. Keep the existing
+Use this procedure if the containers use the old network settings or mount
+the runtime in a container user's home. A restart preserves both. Keep the existing
 host checkout and directory in place. Never replace paths in saved jobs,
 databases, historical profiles, manifests or logs.
 
-1. **Drain work on the old versions.** Pause new submissions and incoming
-   alerts. Wait for active calculations, evidence capture and deliveries to
-   finish. Check the scheduler, outstanding submissions, input ownership and
-   ShakeMap queue. Resolve interrupted or uncertain work before proceeding.
-   Keep future schedules. An empty ShakeMap queue alone is insufficient.
-2. **Stop and preserve both containers.** Use the old release's shutdown
-   instructions while it is still installed. Stop PyFinder first, then
-   ShakeMap once its queue is empty. The current guided `make stop` rejects
-   the old mount layout. Confirm both containers have stopped and inspect
-   their images, mounts and writable layers.
+1. **Drain work on the old versions.** Follow the [planned stop precautions](#stop-and-restart).
+   Check the ShakeMap queue while it is still running. Wait for calculations,
+   result collection and deliveries to finish.
+2. **Stop and preserve both containers.** If both mount `/runtime` and the
+   images and settings still match, [`make stop`](#stop-and-restart) accepts
+   the old port binding for draining. For home-directory mounts, use the old
+   release's shutdown instructions. Stop PyFinder first, then ShakeMap once
+   its queue is empty. Confirm both have stopped and inspect their images,
+   mounts and writable layers.
 
    ```sh
    docker inspect --format '{{.Name}} {{.State.Status}} {{.Image}} {{json .Mounts}}' pyfinder-docker shakemap-docker
@@ -576,10 +625,12 @@ databases, historical profiles, manifests or logs.
    revisions, container-only files, `deployment.env` and a consistent backup of
    the whole runtime, including hidden files, SQLite sidecars and permissions.
    Check that you can restore the backup at the same absolute path.
-3. **Review before replacement.** Do not combine this change with staged
-   grid replacements, ownership repairs or unreviewed dependency and provider
-   upgrades. Check UID 1000 access first. Finalization can activate staged
-   grids and repair writable directories. Stop if either would change existing
+3. **[Check for unfinished work](#check-for-unfinished-work-before-replacement)**
+   after shutdown, while the original URL and both containers are still in place.
+   Do not combine this change with staged grid replacements, ownership
+   repairs or unreviewed dependency and provider upgrades. Check UID 1000
+   access first. Finalization can activate staged grids and repair writable
+   directories. Stop if either would change existing
    data. For any operator profile you actually use, check that its active
    references use the new container paths. Earlier automatic input and valid
    alert-file settings are translated in memory. Use `/runtime/pyfinder/`
@@ -587,12 +638,20 @@ databases, historical profiles, manifests or logs.
 4. **Replace only the verified, stopped containers.** After checking the
    backups, remove the two stopped containers with
    `docker rm pyfinder-docker shakemap-docker`. This discards their writable
-   layers. Keep the host directory and images. Use compatible revisions of
-   all three repositories, temporarily disable integration as for installation,
-   [build both images](../scripts/README.md),
+   layers. Keep the host directory, host port and images. Use compatible
+   revisions of all three repositories. Set these two lines in `deployment.env`.
+
+   ```text
+   PYFINDER_SHAKEMAP_URL=http://shakemap-docker:9010
+   PYFINDER_SHAKEMAP_ENABLED=false
+   ```
+
+   [Build both images](../README.md#stage-1-build-pyfinder-and-shakemap),
    [validate the existing grids](data-preparation.md#validate-the-grids) and
    run `make finalize COMPONENT=shakemap`.
-5. **Verify before resuming.** Run `make install` with ShakeMap ready and PyFinder absent.
+5. **Verify before resuming.** Run `docker port shakemap-docker 9010/tcp`.
+   Expect only `127.0.0.1` with your host port. Run `make install` with
+   ShakeMap ready and PyFinder absent.
    This repeats the PyFinder checks without rebuilding either image.
    Verify retained events, archives, input and product checksums and the new
    test sequence. Inspect the mounts for `/runtime` and confirm that ShakeMap's
@@ -641,6 +700,8 @@ docker cp pyfinder-docker:/path/to/file /absolute/path/to/backup/file
 Verify the saved files and capture any needed Docker logs. Preserve
 `deployment.env` and all of `runtime/`, including the queue, credentials,
 data and results. The copy example covers a container file only.
+[Check for unfinished work](#check-for-unfinished-work-before-replacement)
+before proceeding.
 
 **Removal discards remaining container-only files.** Once you have checked
 the backups, remove just the stopped PyFinder container.
@@ -682,9 +743,10 @@ policy. An upgrade requires no scheduler reset.
 
 ## Upgrade ShakeMap
 
-1. Pause submissions, [stop both services](#stop-and-restart) and preserve
-   the settings, runtime, image revisions, Docker logs and container-only
-   files as for a [mount upgrade](#upgrade-both-container-mounts).
+1. [Stop both services](#stop-and-restart), preserve the settings, runtime,
+   image revisions, Docker logs and container-only files as for a
+   [mount upgrade](#upgrade-both-container-mounts), then
+   [check for unfinished work](#check-for-unfinished-work-before-replacement).
 2. Select compatible sources. Refresh the host tools with
    `python -m pip install -e ../shakemap-docker` and run
    `make build COMPONENT=shakemap`.
@@ -738,7 +800,9 @@ the history you need and manage old logs while the services are stopped.
 | --- | --- |
 | Missing image | Check the Docker host and existing containers first. For a new installation without containers, retry `make install`. For a replacement, follow the [PyFinder](#upgrade-the-caller) or [ShakeMap](#upgrade-shakemap) procedure. |
 | A PyFinder container already exists during verification | Follow the [upgrade procedure](#upgrade-the-caller) even if the container is stopped. |
+| Old public binding or default bridge | Follow the [network upgrade](#network-upgrade) for both containers. |
 | Image, settings or mounts have changed | Confirm the checkout and settings. Replace PyFinder using the upgrade procedure or [finalize ShakeMap](#data-initialization-and-ownership) as appropriate. |
+| Linked FinDer files or grid directories | Inspect the reported path and its target before retrying. Preserve both. Use separate regular files for each event and real directories for the grid data. |
 | `denied: denied` fetching `ghcr.io/sceylan/finder-base` | [Check the GitHub account, token and package access](#access-to-the-finder-base-image). |
 | Buildx check fails or Docker warns about the legacy builder | [Check Buildx](#check-buildx). |
 | Access denied on a runtime file or folder | [Check the affected path and permissions](#fix-permission-errors). |
@@ -780,8 +844,9 @@ Use the [restart procedure](#stop-and-restart) when ready.
 
 ## Real playback
 
-Playback uses current observations for selected events. It requires a running,
-compatible PyFinder container and an available ShakeMap service. Continuous
+Playback uses current observations for selected events. It requires the
+running PyFinder container on the ShakeMap bridge. It checks the connection
+before scheduling any calculations. Continuous
 monitoring stays active and can process new alerts at the same time.
 
 To see the built-in event IDs without calculating anything, run

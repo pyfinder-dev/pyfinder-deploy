@@ -170,6 +170,7 @@ class CallerBoundaryTests(unittest.TestCase):
         arguments, options = next(call for call in self.calls if call[0][1] == "run")
         self.assertEqual(arguments[-3:], [IMAGE_ID, "-I", "-"])
         self.assertEqual(arguments[arguments.index("--name") + 1], "pyfinder-docker")
+        self.assertEqual(arguments[arguments.index("--network") + 1], "pyfinder-shakemap")
         self.assertEqual(arguments[arguments.index("--user") + 1], "1000:1000")
         self.assertEqual(arguments[arguments.index("--entrypoint") + 1], probe.PYTHON)
         self.assertEqual(arguments.count("--mount"), 1)

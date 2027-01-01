@@ -7,6 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -395,8 +396,7 @@ class DeploymentTests(unittest.TestCase):
                     lines = [line.strip() for line in connection.splitlines()]
                     self.assertIn("(cd ../pyfinder && pwd -P)", lines)
                     self.assertIn("(cd ../shakemap-docker && pwd -P)", lines)
-                    self.assertIn("http://host.docker.internal:9010", connection)
-                    self.assertTrue(any(line.startswith("docker network inspect bridge ") for line in lines))
+                    self.assertIn("http://shakemap-docker:9010", connection)
                     self.assertIn("make install", lines)
                     self.assertEqual(self.config.read_bytes(), template)
             run.assert_not_called()
@@ -474,7 +474,7 @@ class DeploymentTests(unittest.TestCase):
             (("build", "--component", "pyfinder"),
              "docker", "make build COMPONENT=shakemap"),
             (("build", "--component", "shakemap"),
-             "build-shakemap-docker.sh", "make data COMPONENT=shakemap DATA_ACTION=provision"),
+             "build-shakemap-docker.sh", "make data"),
             (("data", "--component", "shakemap", "--data-action", "provision"),
              "manage-shakemap-data.sh", "make finalize COMPONENT=shakemap"),
             (("finalize", "--component", "shakemap"),
@@ -708,7 +708,25 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(self.runtime.is_symlink())
         self.assertEqual(list(preserved.iterdir()), [])
 
-    def test_data_action_is_explicit_and_forwarded(self):
+    def test_make_data_only_stages_replacements_when_explicitly_requested(self):
+        # Exercise Make and the launcher, stopping at the grid helper before any download.
+        (self.root / "scripts").mkdir()
+        for name in ("Makefile", "scripts/deploy", "scripts/deployment.py"):
+            shutil.copy(deployment.ROOT / name, self.root / name)
+        helper = self.shakemap / "scripts/manage-shakemap-data.sh"
+        helper.write_text('#!/bin/sh\nprintf "%s\\n" "$1"\n')
+        helper.chmod(0o755)
+        env = {"PATH": f"{sys.prefix}/bin:{os.environ['PATH']}", "VIRTUAL_ENV": sys.prefix}
+        for options, expected in (([], "provision"), (["DATA_ACTION=stage"], "stage")):
+            result = subprocess.run(["make", "data", *options], cwd=self.root, env=env,
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), expected)
+        result = subprocess.run(["make", "data"], cwd=self.root, env={**env, "DATA_ACTION": "stage"},
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_script_data_action_is_explicit_and_forwarded(self):
         self.configure_service()
         with patch.object(deployment, "helper") as helper:
             with self.assertRaises(deployment.DeploymentError):
@@ -738,13 +756,16 @@ class DeploymentTests(unittest.TestCase):
             PYFINDER_SHAKEMAP_URL="http://service.test:9010",
         )
         self.write_config()
-        with (patch.object(deployment, "inspect", side_effect=self.preflight_records()[:2]),
+        with (patch.object(deployment, "inspect", side_effect=self.preflight_records()),
+              patch.object(deployment, "run", return_value=json.dumps(
+                  self.service_response("http://127.0.0.1:9010/config"))) as run,
               patch.object(deployment, "get_json", side_effect=self.service_response) as http,
               patch.object(deployment, "helper") as helper):
             code, output, steps = self.command("start", "--component", "pyfinder")
             self.assertEqual(code, 0)
             self.assertEqual(output, "")
             self.assertIn("make verify", [line.strip() for line in steps.splitlines()])
+            self.assertEqual(run.call_args.args[0][:3], ["docker", "exec", "caller-id"])
             helper.assert_called_once_with(
                 self.settings, "pyfinder", "pyfinder", ["continuous"]
             )
@@ -756,9 +777,9 @@ class DeploymentTests(unittest.TestCase):
         self.write_config()
         for defect in (
             "stopped", "old-target", "container-env", "host-env", "not-ready", "different-root",
-            "missing-root", "image-id", "maximum", "binding", "published",
+            "missing-root", "image-id", "maximum", "binding", "published", "exposed", "unrelated",
         ):
-            records = self.preflight_records()[:2]
+            records = self.preflight_records()[:3]
             health = {"ready": True}
             config = self.service_response("http://127.0.0.1:9010/config")
             if defect == "stopped":
@@ -773,6 +794,10 @@ class DeploymentTests(unittest.TestCase):
                 records[1]["HostConfig"]["PortBindings"]["9010/tcp"][0]["HostPort"] = "19010"
             elif defect == "published":
                 records[1]["NetworkSettings"]["Ports"]["9010/tcp"][0]["HostPort"] = "19010"
+            elif defect == "exposed":
+                records[1]["NetworkSettings"]["Ports"]["9010/tcp"][0]["HostIp"] = "0.0.0.0"
+            elif defect == "unrelated":
+                records[2]["Containers"]["other-id"] = {"Name": "other"}
             elif defect == "image-id":
                 config["identity"]["deployment"]["image_id"] = "other-service"
             elif defect == "maximum":
@@ -898,15 +923,16 @@ class DeploymentTests(unittest.TestCase):
         port = self.settings["SHAKEMAP_PORT"]
         maximum = self.settings["SHAKEMAP_MAX_CONCURRENT"]
         service = {
+            "Id": "service-id",
             "Image": "image-id",
             "Mounts": [parent.copy()],
             "State": {"Running": True},
             "Config": {"Env": ["RUNTIME_ROOT=/runtime", f"SHAKEMAP_SHARED_RUNTIME_ROOT={self.runtime}",
                                "SHAKEMAP_IMAGE_ID=image-id", f"SHAKEMAP_MAX_CONCURRENT={maximum}"]},
-            "HostConfig": {"PortBindings": {"9010/tcp": [{"HostIp": "", "HostPort": port}]}},
-            "NetworkSettings": {"Ports": {"9010/tcp": [
-                {"HostIp": address, "HostPort": port} for address in ("0.0.0.0", "::")
-            ]}},
+            "HostConfig": {"NetworkMode": "pyfinder-shakemap",
+                           "PortBindings": {"9010/tcp": [{"HostIp": "127.0.0.1", "HostPort": port}]}},
+            "NetworkSettings": {"Networks": {"pyfinder-shakemap": {}},
+                                "Ports": {"9010/tcp": [{"HostIp": "127.0.0.1", "HostPort": port}]}},
         }
         for name in ("global", "regional", "test"):
             service["Mounts"].append({
@@ -915,6 +941,9 @@ class DeploymentTests(unittest.TestCase):
             })
         caller_settings = self.settings | {"PYFINDER_SHAKEMAP_INPUT_DIRECTORY": deployment.INPUT_TARGET}
         caller = {
+            "Id": "caller-id",
+            "HostConfig": {"NetworkMode": "pyfinder-shakemap"},
+            "NetworkSettings": {"Networks": {"pyfinder-shakemap": {}}},
             "Image": "image-id",
             "Mounts": [parent.copy()],
             "State": {"Running": True},
@@ -922,7 +951,12 @@ class DeploymentTests(unittest.TestCase):
                 "Env": [f"{key}={caller_settings[key]}" for key in deployment.APPLICATION_KEYS],
             },
         }
-        return [{"Id": "image-id"}, service, {"Id": "image-id"}, caller]
+        if self.settings["PYFINDER_SHAKEMAP_ENABLED"] == "true":
+            caller["Config"]["Env"].append(f"SHAKEMAP_SHARED_RUNTIME_ROOT={self.runtime}")
+        bridge = {"Driver": "bridge", "Internal": False, "Labels": {"pyfinder-shakemap": "true"},
+                  "Containers": {"service-id": {"Name": "shakemap-docker"},
+                                 "caller-id": {"Name": "pyfinder-docker"}}}
+        return [{"Id": "image-id"}, service, bridge, {"Id": "image-id"}, caller]
 
     def service_response(self, url):
         endpoint = "http://127.0.0.1:" + self.settings["SHAKEMAP_PORT"]
@@ -951,7 +985,8 @@ class DeploymentTests(unittest.TestCase):
         with (
             patch.object(deployment, "inspect", side_effect=self.preflight_records()),
             patch.object(deployment, "get_json", side_effect=self.service_response) as http,
-            patch.object(deployment, "run") as run,
+            patch.object(deployment, "run", return_value=json.dumps(
+                self.service_response("http://127.0.0.1:9010/config"))) as run,
         ):
             code, output, steps = self.command("verify")
             self.assertEqual(code, 0)
@@ -960,7 +995,28 @@ class DeploymentTests(unittest.TestCase):
                           [line.strip() for line in steps.splitlines()])
             self.assertEqual([call.args[0] for call in http.call_args_list],
                              ["http://127.0.0.1:9010/" + path for path in ("healthz", "config", "configurations")])
-            run.assert_not_called()
+            self.assertEqual(run.call_args.args[0][:3], ["docker", "exec", "caller-id"])
+
+    def test_host_health_cannot_mask_wrong_service_inside_pyfinder(self):
+        self.settings["PYFINDER_SHAKEMAP_ENABLED"] = "true"
+        response = self.service_response("http://127.0.0.1:9010/config")
+        response["identity"]["deployment"]["image_id"] = "unrelated"
+        with patch.object(deployment, "run", return_value=json.dumps(response)), self.assertRaises(deployment.DeploymentError):
+            self.check_preflight(self.preflight_records())
+
+    def test_old_public_binding_can_only_be_used_for_draining(self):
+        records = self.preflight_records()[:2]
+        service = records[1]
+        service["HostConfig"]["NetworkMode"] = "default"
+        service["HostConfig"]["PortBindings"]["9010/tcp"][0]["HostIp"] = ""
+        service["NetworkSettings"]["Networks"] = {"bridge": {}}
+        service["NetworkSettings"]["Ports"]["9010/tcp"][0]["HostIp"] = "0.0.0.0"
+        with (patch.object(deployment, "inspect", side_effect=records * 2),
+              patch.object(deployment, "get_json", side_effect=self.service_response)):
+            with self.assertRaises(deployment.DeploymentError):
+                deployment.require_shakemap(self.settings)
+            self.assertEqual(deployment.require_shakemap(self.settings, for_stop=True)[0],
+                             "http://127.0.0.1:9010")
 
     def test_preflight_uses_configured_host_port_and_concurrency(self):
         self.settings.update(SHAKEMAP_PORT="19010", SHAKEMAP_MAX_CONCURRENT="2")
@@ -969,7 +1025,7 @@ class DeploymentTests(unittest.TestCase):
     def test_preflight_rejects_wrong_source_extra_bind_or_writable_service_data(self):
         for defect in ("source", "old-target", "extra-input", "service-data-rw", "missing-overlay"):
             records = self.preflight_records()
-            service, caller = records[1], records[3]
+            service, caller = records[1], records[4]
             if defect == "source":
                 caller["Mounts"][0]["Source"] = str(self.root / "old-runtime")
             elif defect == "old-target":
@@ -991,7 +1047,7 @@ class DeploymentTests(unittest.TestCase):
     def test_preflight_rejects_stopped_containers_without_lifecycle_mutation(self):
         # A healthy HTTP response can outlive or come from another container.
         # Require the inspected canonical owner itself to be running as well.
-        for index, name in ((1, "shakemap-docker"), (3, "pyfinder-docker")):
+        for index, name in ((1, "shakemap-docker"), (4, "pyfinder-docker")):
             records = self.preflight_records()
             records[index]["State"]["Running"] = False
             with self.subTest(container=name), patch.object(deployment, "run") as run:
@@ -1003,7 +1059,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_preflight_refuses_stale_image_without_lifecycle_mutation(self):
         records = self.preflight_records()
-        records[3]["Image"] = "old-image"
+        records[4]["Image"] = "old-image"
         with self.assertRaisesRegex(deployment.DeploymentError, "stale image"):
             self.check_preflight(records)
 

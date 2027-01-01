@@ -100,13 +100,17 @@ class CheckTests(unittest.TestCase):
         environment = self.settings | {"PYFINDER_SHAKEMAP_INPUT_DIRECTORY": "/runtime/shakemap/data/inputs"}
         entries = [f"{key}={value}" for key, value in environment.items()
                    if key in deployment.APPLICATION_KEYS or key == "PYFINDER_ALERT_CONFIG"]
+        if self.settings["PYFINDER_SHAKEMAP_ENABLED"] == "true":
+            entries.append(f"SHAKEMAP_SHARED_RUNTIME_ROOT={self.runtime}")
         if component == "shakemap":
             entries = ["RUNTIME_ROOT=/runtime", f"SHAKEMAP_SHARED_RUNTIME_ROOT={self.runtime}",
                        "SHAKEMAP_IMAGE_ID=shakemap-docker:latest", "SHAKEMAP_MAX_CONCURRENT=10"]
         return {"Image": "pyfinder:dev" if component == "pyfinder" else "shakemap-docker:latest",
                 "State": {"Running": True}, "Mounts": mounts,
-                "HostConfig": {"PortBindings": {"9010/tcp": [{"HostIp": "", "HostPort": "9010"}]}},
-                "NetworkSettings": {"Ports": {"9010/tcp": [{"HostIp": "0.0.0.0", "HostPort": "9010"}]}},
+                "HostConfig": {"NetworkMode": "pyfinder-shakemap",
+                               "PortBindings": {"9010/tcp": [{"HostIp": "127.0.0.1", "HostPort": "9010"}]}},
+                "NetworkSettings": {"Networks": {"pyfinder-shakemap": {}},
+                                    "Ports": {"9010/tcp": [{"HostIp": "127.0.0.1", "HostPort": "9010"}]}},
                 "Config": {"Env": entries}}
 
     def get_json(self, url):
