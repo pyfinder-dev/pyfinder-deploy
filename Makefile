@@ -1,64 +1,80 @@
-# Every target delegates to one responsibility-specific helper.
+# Keep all behavior in the helpers so Make and direct callers use the same code.
 .DEFAULT_GOAL := help
-.PHONY: help setup build data finalize start stop status check reset verify verify-image verify-native verify-caller test
-COMPONENT ?=
-EVIDENCE ?=
-DATA_ACTION ?=
-export COMPONENT DATA_ACTION EVIDENCE
+.PHONY: help install clean setup build data finalize start stop status check reset verify verify-image verify-native verify-caller test
+export DATA_ACTION EVIDENCE VS30_SOURCE TOPO_SOURCE NO_DOWNLOAD NO_CACHE SHAKEMAP_URL
 
 help:
-	@echo 'First installation'
-	@echo '  1. Install the host tools as shown in README.md and run make setup.'
-	@echo '  2. Set the two repository paths and ShakeMap URL in deployment.env. Keep integration disabled.'
-	@echo '  3. Run make build COMPONENT=pyfinder and make build COMPONENT=shakemap.'
-	@echo '     Run make data COMPONENT=shakemap DATA_ACTION=provision for the global grids'
-	@echo '     or import local copies as shown in docs/data-preparation.md.'
-	@echo '     Run make finalize COMPONENT=shakemap to start and test ShakeMap.'
-	@echo '  4. Run make verify-image before creating the PyFinder container.'
-	@echo '     Use a new report folder name for the connection check.'
-	@echo '     make verify-caller EVIDENCE="$$(cd .. && pwd -P)/probe-001"'
-	@echo '     Run make check. Expect BLOCKED and a nonzero exit because PyFinder is absent'
-	@echo '     and integration is disabled. Investigate any other findings.'
-	@echo '     See docs/verification.md for required fixes and optional regional checks.'
-	@echo '  5. Set PYFINDER_SHAKEMAP_ENABLED=true when ready for live processing.'
-	@echo '     Run make start COMPONENT=pyfinder, then make verify.'
-	@echo ''
-	@echo 'Other commands'
-	@echo '  make status shows container state. See README.md for safe stop and restart.'
-	@echo '  make data COMPONENT=shakemap DATA_ACTION=inspect shows grid locations and status.'
-	@echo '  make data COMPONENT=shakemap DATA_ACTION=validate checks manually placed grids.'
-	@echo '  make data COMPONENT=shakemap DATA_ACTION=stage prepares replacement grids.'
-	@echo '  Review them before finalizing again. See docs/data-preparation.md.'
-	@echo '  make test and make verify-native need extra dependencies. See docs/verification.md.'
-	@echo '  Finalization and make verify-native archive the previous global test result.'
-	@echo '  A failed verification can stop ShakeMap.'
-	@echo '  make reset permanently deletes all scheduler rows. See docs/installation-and-operations.md.'
+	@printf '%s\n' \
+	  '================================================================' \
+	  '  PYFINDER DEPLOYMENT' \
+	  '================================================================' \
+	  'FIRST INSTALLATION' \
+	  '  make install   Confirm with INSTALL to build both images, start' \
+	  '                 ShakeMap and check PyFinder. PyFinder stays offline.' \
+	  '  make start     Review pending work. Confirm with START to go live.' \
+	  '' \
+	  'EVERYDAY COMMANDS' \
+	  '  make status    See which containers are running or stopped.' \
+	  '  make check     Inspect settings and service. Skips an active queue.' \
+	  '  make verify    Check running containers, mounts and settings. Read only.' \
+	  '  make stop      Stop PyFinder first, then wait for ShakeMap jobs.' \
+	  '                 Let active work finish first. Stopping can interrupt' \
+	  '                 local runs and send pending email if enabled.' \
+	  '  make start     Resume a stopped installation.' \
+	  '' \
+	  'MAINTENANCE' \
+	  '  make clean     Preview removal of stopped containers and image tags.' \
+	  '                 Keeps settings and runtime/. Confirming loses files' \
+	  '                 stored only in containers and their Docker logs.' \
+	  '  make reset     Permanently delete scheduled work and scheduler' \
+	  '                 history without asking for confirmation.' \
+	  '  make test      Run the offline deployment tests.' \
+	  '' \
+	  'COMPONENT COMMANDS   See scripts/README.md for all options.' \
+	  '  Component start skips approval. Component stop acts by Docker name' \
+	  '  without checking this checkout or waiting for the queue.' \
+	  '  make setup     Optional blank settings before make install.' \
+	  '  make build COMPONENT=pyfinder' \
+	  '  make build COMPONENT=shakemap' \
+	  '  make data COMPONENT=shakemap DATA_ACTION=provision' \
+	  '  make finalize COMPONENT=shakemap' \
+	  '  make verify-image' \
+	  '  make verify-caller' \
+	  '  make start COMPONENT=pyfinder' \
+	  '  make stop COMPONENT=pyfinder' \
+	  '  make verify-native   Runs a calculation. A failure can stop ShakeMap.' \
+	  '' \
+	  'Installation guide    README.md' \
+	  'Recovery guide        docs/installation-and-operations.md'
 
-setup:
-	./scripts/setup-deployment.sh
-build:
-	./scripts/build-deployment.sh --component "$${COMPONENT}"
+install clean setup status check reset verify test:
+	@./scripts/deploy --workspace $@
+
+build finalize:
+	@./scripts/deploy --workspace $@ --component "$${COMPONENT}"
+
 data:
-	./scripts/data-deployment.sh --component "$${COMPONENT}" --data-action "$${DATA_ACTION}"
-finalize:
-	./scripts/finalize-deployment.sh --component "$${COMPONENT}"
+	@./scripts/deploy --workspace data --component "$${COMPONENT}" --data-action "$${DATA_ACTION}"
+
+# An inherited selector must never bypass guided approval or queue draining.
+ifeq ($(origin COMPONENT),command line)
+export COMPONENT
+start stop:
+	@./scripts/deploy --workspace $@ --component "$${COMPONENT}"
+else ifeq ($(origin COMPONENT),undefined)
 start:
-	./scripts/start-deployment.sh --component "$${COMPONENT}"
+	@./scripts/deploy --workspace up
 stop:
-	./scripts/stop-deployment.sh --component "$${COMPONENT}"
-status:
-	./scripts/status-deployment.sh
-check:
-	./scripts/check-deployment.sh
-reset:
-	./scripts/reset-deployment.sh
-verify:
-	./scripts/verify-deployment.sh
+	@./scripts/deploy --workspace down
+else
+start stop:
+	@echo '[ERROR] Unset COMPONENT or specify it on the make command line.' >&2
+	@exit 2
+endif
+
 verify-image:
-	./scripts/verify-deployment.sh --live --component pyfinder
+	@./scripts/deploy --workspace verify --live --component pyfinder
 verify-native:
-	./scripts/verify-deployment.sh --live --component shakemap
+	@./scripts/deploy --workspace verify --live --component shakemap
 verify-caller:
-	./scripts/verify-caller-deployment.sh --evidence "$${EVIDENCE}"
-test:
-	./scripts/test-deployment.sh
+	@./scripts/deploy --workspace verify-caller --evidence "$${EVIDENCE}"

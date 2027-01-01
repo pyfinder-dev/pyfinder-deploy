@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Make selects the workspace automatically. Existing direct wrappers also
+# support a caller-activated environment for standalone component commands.
+set -euo pipefail
+here="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+workspace="$(cd -P -- "$here/../.." && pwd)/.venv"
+if [[ "${1:-}" == --workspace ]]; then
+    shift
+    if [[ -x "$workspace/bin/python" ]]; then
+        export VIRTUAL_ENV="$workspace"
+        export PATH="$workspace/bin:$PATH"
+    fi
+fi
+action="${1:?missing deployment action}"
+shift
+case "$action" in
+    install|reset|clean)
+        if [[ -n "${COMPONENT:-}" ]]; then
+            echo "[ERROR] $action does not accept COMPONENT." >&2
+            exit 2
+        fi ;;
+esac
+if [[ -z "${VIRTUAL_ENV:-}" || "$(command -v python)" != "$VIRTUAL_ENV/bin/python" ]]; then
+    printf '[ERROR] Activate the project environment with source %q\n' "$workspace/bin/activate" >&2
+    echo "For first setup see pyfinder-deploy/README.md." >&2
+    exit 2
+fi
+case "$action" in
+    install|up|down|clean|verify-caller)
+        if [[ "$VIRTUAL_ENV" != "$workspace" ]]; then
+            printf '[ERROR] Use the workspace environment. Run source %q\n' "$workspace/bin/activate" >&2
+            exit 2
+        fi ;;
+esac
+python="$VIRTUAL_ENV/bin/python"
+case "$action" in
+    test) cd "$here/.."; exec "$python" -B -m unittest discover -s tests -v ;;
+    verify-caller) exec "$python" -B "$here/verify_caller_boundary.py" "$@" ;;
+    install|up|down|clean) exec "$python" -B "$here/workflow.py" "$action" "$@" ;;
+    *) exec "$python" -B "$here/deployment.py" "$action" "$@" ;;
+esac

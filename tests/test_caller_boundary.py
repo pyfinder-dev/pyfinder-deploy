@@ -127,6 +127,42 @@ class CallerBoundaryTests(unittest.TestCase):
         with patch.object(probe, "command", side_effect=self.command):
             return probe.verify(self.settings, self.evidence)
 
+    def run_cli(self, *options):
+        with (
+            patch.object(sys, "argv", ["verify-caller", "--evidence", str(self.evidence), *options]),
+            patch.object(probe.deployment, "load_settings", return_value=self.settings),
+            patch.object(probe, "command", side_effect=self.command),
+            redirect_stderr(io.StringIO()) as error,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            code = probe.main()
+        return code, output.getvalue(), error.getvalue()
+
+    def test_verified_connection_hands_off_to_check_only(self):
+        code, output, guidance = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertIn("[OK]", output)
+        self.assertIn(str(self.evidence), output)
+        self.assertIn("BLOCKED", guidance)
+        self.assertIn("make check", [line.strip() for line in guidance.splitlines()])
+        self.assertNotIn("make start", output + guidance)
+
+    def test_failed_connection_reports_recovery_without_success_handoff(self):
+        self.behavior = "failure"
+        code, output, guidance = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn("[ERROR]", guidance)
+        self.assertIn("summary.json", guidance)
+        self.assertIn(str(self.evidence), guidance)
+        self.assertNotIn("[OK]", output + guidance)
+        self.assertNotIn("make check", output + guidance)
+
+    def test_alternate_settings_are_kept_for_the_next_check(self):
+        code, _, guidance = self.run_cli("--config", str(self.root / "another.env"))
+        self.assertEqual(code, 0)
+        self.assertIn("--config", guidance)
+        self.assertNotIn("make check", guidance)
+
     def test_success_pins_image_and_checks_real_shared_marker_without_source_mount(self):
         self.assertEqual(list(self.source.iterdir()), [])
         result = self.verify()
@@ -288,7 +324,6 @@ class CallerBoundaryTests(unittest.TestCase):
                 code = probe.main()
             self.assertEqual(code, 1)
             self.assertIn(str(fixture), error.getvalue())
-            self.assertIn("no probe evidence was created", error.getvalue())
             self.assertNotIn("not-json-private-content", error.getvalue())
             self.assertNotIn("Traceback", error.getvalue())
             self.assertEqual(output.getvalue(), "")
@@ -315,6 +350,32 @@ class CallerBoundaryTests(unittest.TestCase):
                          f"/runtime/pyfinder/playbacks/{event_id}/shakemap-verification")
         self.assertEqual(result["calculation"]["outcome"], "FAILED")
         self.assertEqual(len(result["installed_modules"]), len(probe.MODULES) + 2)
+
+    def test_matched_synthetic_failure_does_not_prompt_live_startup(self):
+        fixture, event_id = self.prepare_native()
+        path = self.root / "fixture.json"
+        path.write_text(json.dumps(fixture))
+        self.calculation["outcome"] = "FAILED"
+        code, output, guidance = self.run_cli(
+            "--calculation-fixture", str(path), "--event-id", event_id, "--expect-native", "FAILED"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("FAILED", output)
+        self.assertNotIn("make check", output + guidance)
+        self.assertNotIn("make start", output + guidance)
+
+    def test_mismatched_calculation_outcome_requires_review_and_a_new_id(self):
+        fixture, event_id = self.prepare_native()
+        path = self.root / "fixture.json"
+        path.write_text(json.dumps(fixture))
+        self.calculation["outcome"] = "FAILED"
+        code, output, guidance = self.run_cli(
+            "--calculation-fixture", str(path), "--event-id", event_id
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("--event-id", guidance)
+        self.assertNotIn("[OK]", output + guidance)
+        self.assertTrue((self.evidence / "summary.json").is_file())
 
     def test_harness_failure_never_passes_expected_native_failure(self):
         fixture, event_id = self.prepare_native()

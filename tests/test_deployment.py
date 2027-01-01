@@ -5,6 +5,7 @@ import importlib.util
 import io
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 import sqlite3
 import subprocess
@@ -57,6 +58,20 @@ class DeploymentTests(unittest.TestCase):
     def arguments(self, action, component=None, **options):
         return argparse.Namespace(action=action, component=component, config=self.config,
                                   live=options.get("live", False), data_action=options.get("data_action"))
+
+    def command(self, *arguments):
+        """Run the CLI against this test's checkout and collect both streams."""
+        with (
+            patch.object(deployment, "ROOT", self.root),
+            patch.object(sys, "argv", ["deployment.py", *arguments]),
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as error,
+        ):
+            try:
+                code = deployment.main()
+            except SystemExit as exc:
+                code = exc.code
+        return 0 if code is None else code, output.getvalue(), error.getvalue()
 
     def configure_service(self):
         (self.runtime / "shakemap/data/inputs").mkdir(parents=True, exist_ok=True)
@@ -351,7 +366,7 @@ class DeploymentTests(unittest.TestCase):
         with (
             patch.object(deployment, "ROOT", self.root),
             patch.object(deployment, "PYFINDER_RUNTIME", runtime),
-            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as output,
         ):
             deployment.setup(alternate)
         self.assertEqual(alternate.read_text(), "example contents")
@@ -359,6 +374,44 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.config.read_text().splitlines()[0],
                          "PYFINDER_REPOSITORY=" + str(self.pyfinder))
         self.assertIn(str(alternate), output.getvalue())
+        self.assertNotIn("make build", output.getvalue())
+
+    def test_setup_shows_manual_configuration_before_any_build(self):
+        template = (deployment.ROOT / "deployment.env.example").read_bytes()
+        (self.root / "deployment.env.example").write_bytes(template)
+        self.config.unlink()
+        # Running setup again before completing the fields must still explain
+        # how to get the values. Neither invocation should run Docker.
+        with patch.object(deployment, "run") as run:
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    code, output, steps = self.command("setup")
+                    self.assertEqual(code, 0)
+                    self.assertEqual(output, "")
+                    connection = steps
+                    for setting in ("PYFINDER_REPOSITORY", "SHAKEMAP_REPOSITORY",
+                                    "PYFINDER_SHAKEMAP_URL", "PYFINDER_SHAKEMAP_ENABLED=false"):
+                        self.assertIn(setting, connection)
+                    lines = [line.strip() for line in connection.splitlines()]
+                    self.assertIn("(cd ../pyfinder && pwd -P)", lines)
+                    self.assertIn("(cd ../shakemap-docker && pwd -P)", lines)
+                    self.assertIn("http://host.docker.internal:9010", connection)
+                    self.assertTrue(any(line.startswith("docker network inspect bridge ") for line in lines))
+                    self.assertIn("make install", lines)
+                    self.assertEqual(self.config.read_bytes(), template)
+            run.assert_not_called()
+
+    def test_setup_preserves_enabled_settings_without_echoing_values_or_suggesting_first_build(self):
+        self.settings.update(PYFINDER_SHAKEMAP_ENABLED="true", PYFINDER_SHAKEMAP_URL="http://service.test")
+        self.write_config()
+        before = self.config.read_bytes()
+        code, output, steps = self.command("setup")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertNotIn("service.test", output + steps)
+        self.assertNotIn("make build", output + steps)
+        self.assertNotIn("make install", output + steps)
+        self.assertIn("docs/installation-and-operations.md", steps)
 
     def test_setup_filesystem_failures_are_actionable_without_tracebacks_or_repair(self):
         original = self.config.read_bytes()
@@ -395,26 +448,94 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("17", str(error.exception))
         self.assertNotIn("private-stderr", str(error.exception))
 
-    def test_action_progress_uses_stderr_and_never_announces_success_after_failure(self):
+    def test_component_data_stays_on_stdout_and_failure_does_not_advance(self):
         for failure in (False, True):
-            def operation(_args):
-                print("command-data")
+            payload = json.dumps({"pinned_integrity_valid": not failure})
+
+            def operation(*args, **kwargs):
+                print(payload)
+                print("child log", file=sys.stderr)
                 if failure:
                     raise deployment.DeploymentError("safe failure")
-                return 0
 
-            with (
-                self.subTest(failure=failure),
-                patch.object(sys, "argv", ["deployment.py", "build", "--component", "shakemap"]),
-                patch.object(deployment, "dispatch", side_effect=operation),
-                redirect_stdout(io.StringIO()) as output,
-                redirect_stderr(io.StringIO()) as error,
-            ):
-                code = deployment.main()
-            self.assertEqual(output.getvalue(), "command-data\n")
-            self.assertEqual(code, 1 if failure else 0)
-            self.assertIn("Starting build (shakemap)", error.getvalue())
-            self.assertEqual("Completed build" in error.getvalue(), not failure)
+            with self.subTest(failure=failure), patch.object(deployment, "run", side_effect=operation):
+                code, output, steps = self.command("data", "--component", "shakemap", "--data-action", "validate")
+                self.assertEqual(output, payload + "\n")
+                self.assertEqual(code, 1 if failure else 0)
+                header, result = steps.split("child log")
+                self.assertNotIn("[OK]", header)
+                self.assertEqual("[ERROR]" in result, failure)
+                self.assertEqual("[OK]" in result, not failure)
+                self.assertEqual("NEXT STEP" in result, not failure)
+                self.assertEqual("make finalize COMPONENT=shakemap" in result, not failure)
+
+    def test_installation_commands_point_to_the_next_action_without_executing_it(self):
+        for arguments, executable, next_command in (
+            (("build", "--component", "pyfinder"),
+             "docker", "make build COMPONENT=shakemap"),
+            (("build", "--component", "shakemap"),
+             "build-shakemap-docker.sh", "make data COMPONENT=shakemap DATA_ACTION=provision"),
+            (("data", "--component", "shakemap", "--data-action", "provision"),
+             "manage-shakemap-data.sh", "make finalize COMPONENT=shakemap"),
+            (("finalize", "--component", "shakemap"),
+             "finalize-shakemap.sh", "make verify-image"),
+            (("verify", "--live", "--component", "pyfinder"), "verify-pyfinder-image.sh",
+             'make verify-caller'),
+        ):
+            with (self.subTest(arguments=arguments), patch.object(deployment, "check_ownership", return_value={}),
+                  patch.object(deployment, "run", return_value="image-id") as run):
+                code, output, steps = self.command(*arguments)
+                self.assertEqual(code, 0)
+                self.assertEqual(output, "")
+                result, next_action = steps.split("NEXT STEP")
+                self.assertIn("[OK]", result)
+                self.assertIn(next_command, [line.strip() for line in next_action.splitlines()])
+                self.assertNotIn("PYFINDER_SHAKEMAP_ENABLED=true", steps)
+                # Finalization also makes a read-only local image query.
+                actions = [call.args[0] for call in run.call_args_list
+                           if call.args[0][:3] != ["docker", "image", "ls"]]
+                self.assertEqual([Path(command[0]).name for command in actions], [executable])
+
+    def test_alternate_settings_never_suggest_finalizing_with_the_default_file(self):
+        alternate = self.root / "alternate.env"
+        self.config.rename(alternate)
+        with patch.object(deployment, "run") as run:
+            code, _, steps = self.command("data", "--component", "shakemap", "--data-action",
+                                          "validate", "--config", str(alternate))
+        self.assertEqual(code, 0)
+        run.assert_called_once()
+        self.assertIn("--config", steps)
+        self.assertNotIn("make finalize", steps)
+
+    def test_finalization_never_recommends_a_rebuild_just_because_docker_is_unreachable(self):
+        for status, command in ((1, "docker info"), (0, "make build COMPONENT=shakemap")):
+            completed = subprocess.CompletedProcess([], status, stdout="")
+            with self.subTest(status=status), patch.object(subprocess, "run", return_value=completed) as run:
+                code, output, steps = self.command("finalize", "--component", "shakemap")
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                self.assertIn("[ERROR]", steps)
+                self.assertNotIn("[OK]", steps)
+                self.assertNotIn("make verify-image", steps)
+                self.assertIn(command, [line.strip() for line in steps.splitlines()])
+                self.assertEqual("make build" in steps, status == 0)
+                run.assert_called_once()
+
+    def test_unset_make_selectors_report_the_required_choice_before_loading_configuration(self):
+        for arguments, option in (
+            (("build", "--component", ""), "COMPONENT"),
+            (("build", "--component", "invalid", "--component", "pyfinder"), "COMPONENT"),
+            (("finalize", "--component", ""), "COMPONENT=shakemap"),
+            (("data", "--component", "shakemap", "--data-action", ""), "DATA_ACTION"),
+        ):
+            with self.subTest(arguments=arguments), patch.object(deployment, "read_settings") as read:
+                code, output, error = self.command(*arguments)
+                read.assert_not_called()
+                self.assertEqual(code, 2)
+                self.assertEqual(output, "")
+                self.assertIn("[ERROR]", error)
+                self.assertIn(option, error)
+                self.assertNotIn("[OK]", error)
 
     def test_unactivated_wrapper_explains_activation_before_any_workflow(self):
         environment = {**os.environ, "VIRTUAL_ENV": ""}
@@ -495,7 +616,7 @@ class DeploymentTests(unittest.TestCase):
         script = self.shakemap / "scripts/build-shakemap-docker.sh"
         script.write_text("#!/bin/sh\nexit 17\n")
         script.chmod(0o755)
-        with self.assertRaisesRegex(deployment.DeploymentError, "17"):
+        with patch.object(deployment, "check_ownership", return_value={}), self.assertRaisesRegex(deployment.DeploymentError, "17"):
             deployment.dispatch(self.arguments("build", "shakemap"))
 
     def test_setup_preserves_local_configuration_and_runtime_contents(self):
@@ -620,7 +741,10 @@ class DeploymentTests(unittest.TestCase):
         with (patch.object(deployment, "inspect", side_effect=self.preflight_records()[:2]),
               patch.object(deployment, "get_json", side_effect=self.service_response) as http,
               patch.object(deployment, "helper") as helper):
-            deployment.dispatch(self.arguments("start", "pyfinder"))
+            code, output, steps = self.command("start", "--component", "pyfinder")
+            self.assertEqual(code, 0)
+            self.assertEqual(output, "")
+            self.assertIn("make verify", [line.strip() for line in steps.splitlines()])
             helper.assert_called_once_with(
                 self.settings, "pyfinder", "pyfinder", ["continuous"]
             )
@@ -670,7 +794,7 @@ class DeploymentTests(unittest.TestCase):
     def test_disabled_caller_start_is_refused_before_commands(self):
         self.configure_service()
         with patch.object(deployment, "run") as run:
-            with self.assertRaisesRegex(deployment.DeploymentError, "enable"):
+            with self.assertRaisesRegex(deployment.DeploymentError, "PYFINDER_SHAKEMAP_ENABLED"):
                 deployment.dispatch(self.arguments("start", "pyfinder"))
             run.assert_not_called()
 
@@ -823,7 +947,20 @@ class DeploymentTests(unittest.TestCase):
 
     def test_preflight_accepts_enabled_caller_with_only_common_parent_bind(self):
         self.settings["PYFINDER_SHAKEMAP_ENABLED"] = "true"
-        self.check_preflight(self.preflight_records())
+        self.write_config()
+        with (
+            patch.object(deployment, "inspect", side_effect=self.preflight_records()),
+            patch.object(deployment, "get_json", side_effect=self.service_response) as http,
+            patch.object(deployment, "run") as run,
+        ):
+            code, output, steps = self.command("verify")
+            self.assertEqual(code, 0)
+            self.assertEqual(output, "")
+            self.assertIn("tail -n 50 runtime/pyfinder/logs/continuous/seismiclistener.log",
+                          [line.strip() for line in steps.splitlines()])
+            self.assertEqual([call.args[0] for call in http.call_args_list],
+                             ["http://127.0.0.1:9010/" + path for path in ("healthz", "config", "configurations")])
+            run.assert_not_called()
 
     def test_preflight_uses_configured_host_port_and_concurrency(self):
         self.settings.update(SHAKEMAP_PORT="19010", SHAKEMAP_MAX_CONCURRENT="2")

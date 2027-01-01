@@ -45,7 +45,7 @@ class CheckTests(unittest.TestCase):
         self.service = self.root / "shakemap"
         for path in (self.runtime, self.caller, self.service):
             path.mkdir(parents=True)
-        self.config = self.root / "deployment.env"
+        self.config = self.runtime.parent / "deployment.env"
         self.settings = {
             "PYFINDER_REPOSITORY": str(self.caller), "SHAKEMAP_REPOSITORY": str(self.service),
             "SHAKEMAP_PORT": "9010",
@@ -126,6 +126,100 @@ class CheckTests(unittest.TestCase):
 
     def report(self):
         return checks.build_report(deployment, self.config)
+
+    def human_check(self, expected_code):
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error:
+            code = checks.check(deployment, self.config)
+        self.assertEqual(code, expected_code)
+        self.assertEqual(error.getvalue(), "")
+        return output.getvalue()
+
+    def prepare_first_install(self):
+        self.inventory.return_value = "shakemap-docker\n"
+        self.settings["PYFINDER_SHAKEMAP_ENABLED"] = "false"
+        self.write_settings()
+        caller = self.caller_check.return_value
+        caller["status"] = "blocked"
+        caller["settings"]["enabled"] = False
+        caller["checks"] = [
+            {"name": "caller_settings", "status": "blocked", "reason": "Test-owned reason"}
+        ]
+        return caller
+
+    def test_prestart_findings_remain_blocked_and_do_not_change_json(self):
+        self.prepare_first_install()
+        text = self.human_check(1)
+        self.assertIn("BLOCKED", text)
+        self.assertIn("pyfinder-docker", text)
+        self.assertIn("PYFINDER_SHAKEMAP_ENABLED=false", text)
+        self.assertNotIn("[ERROR]", text)
+        _, heading, next_step = text.partition("NEXT STEP")
+        self.assertTrue(heading)
+        self.assertIn("make start", [line.strip() for line in next_step.splitlines()])
+        self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
+
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(checks.check(deployment, self.config, json_output=True), 1)
+        self.assertEqual(error.getvalue(), "")
+        self.assertEqual(json.loads(output.getvalue()), self.report())
+
+    def test_check_with_alternate_settings_avoids_starting_the_default_installation(self):
+        self.config = self.root / "another.env"
+        self.prepare_first_install()
+        text = self.human_check(1)
+        self.assertIn("--config", text)
+        self.assertNotIn("make start", [line.strip() for line in text.splitlines()])
+        self.inventory.return_value = ""
+        text = self.human_check(1)
+        self.assertIn("[ERROR] ShakeMap container", text)
+        self.assertNotIn("make finalize", text)
+        self.assertNotIn("make start", text)
+        for finding in self.report()["findings"]:
+            self.assertNotRegex(finding["corrective_action"], r"\bmake (install|start|check|finalize)\b")
+
+    def test_first_install_summarizes_successful_routes_but_identifies_failures(self):
+        self.prepare_first_install()
+        self.profile_status["italy"] = "BLOCKED"
+        text = self.human_check(1)
+        self.assertIn("Italian area (italy.wkt) -> italy", text)
+        self.assertNotIn("switzerland.wkt", text)
+        self.assertIn("[OK] global", text)
+        self.assertIn("switzerland", self.report()["configurations"])
+
+    def test_invalid_or_incomplete_caller_report_never_counts_as_planned_disable(self):
+        caller = self.prepare_first_install()
+        caller["checks"][0]["reason"] = "ShakeMap integration is disabled"
+        for settings in ({}, {"enabled": False}, caller["settings"] | {"enabled": "false"}):
+            with self.subTest(settings=settings):
+                caller["settings"] = settings
+                text = self.human_check(1)
+                self.assertIn("[ERROR] PyFinder source settings", text)
+                self.assertIn(caller["checks"][0]["reason"], text)
+                self.assertNotIn("make start", [line.strip() for line in text.splitlines()])
+
+    def test_stopped_caller_and_unavailable_inventory_are_not_absence(self):
+        self.prepare_first_install()
+        self.inventory.return_value = "pyfinder-docker\nshakemap-docker\n"
+        self.inspection.side_effect = lambda resource, name: (
+            self.inspect(resource, name) | {"State": {"Running": False}}
+            if name == "pyfinder-docker" else self.inspect(resource, name)
+        )
+        text = self.human_check(1)
+        self.assertIn("[ERROR] PyFinder container", text)
+        self.assertIn("docs/installation-and-operations.md", text)
+        self.assertNotIn("make start", [line.strip() for line in text.splitlines()])
+        self.inventory.side_effect = deployment.DeploymentError("unavailable")
+        text = self.human_check(1)
+        self.assertIn("[UNVERIFIED] Deployment docker", text)
+        self.assertNotIn("make start", [line.strip() for line in text.splitlines()])
+
+    def test_unavailable_service_blocks_live_handoff_even_before_first_start(self):
+        self.prepare_first_install()
+        self.http.side_effect = deployment.DeploymentError("unavailable")
+        text = self.human_check(1)
+        self.assertIn("[UNVERIFIED] ShakeMap service health", text)
+        self.assertNotIn("make start", [line.strip() for line in text.splitlines()])
+        self.assertIn("make check", [line.strip() for line in text.splitlines()])
 
     def test_healthy_service_still_requires_the_shared_host_runtime(self):
         def mismatched_service(resource, name):
@@ -253,7 +347,7 @@ class CheckTests(unittest.TestCase):
                 and "PYFINDER_SHAKEMAP_CONFIGURATION" in warning
             ]
             self.assertEqual(len(warnings), 1)
-            self.assertIn(warnings[0], text)
+            self.assertIn(warnings[0], " ".join(text.split()))
         self.assertNotIn("private-obsolete-value", json.dumps(report) + text)
         with patch.object(checks, "build_report", return_value=report):
             with redirect_stdout(io.StringIO()) as output:
@@ -301,7 +395,7 @@ class CheckTests(unittest.TestCase):
         self.caller_check.assert_not_called()
 
     def test_queue_is_read_only_and_requires_explicit_backlog_decision(self):
-        self.inventory.return_value = "shakemap-docker\n"
+        self.prepare_first_install()
         path = self.runtime / "pyfinder/state/scheduled_queries.sqlite3"
         path.parent.mkdir(parents=True)
         with sqlite3.connect(path) as connection:
@@ -312,8 +406,24 @@ class CheckTests(unittest.TestCase):
         item = next(item for item in report["findings"] if item["check"] == "queue")
         self.assertEqual(item["overdue_pending"], 1)
         self.assertEqual(item["status"], "blocked")
+        text = self.human_check(1)
+        self.assertIn("[ERROR] PyFinder queue", text)
+        self.assertIn("Overdue pending: 1", text)
+        self.assertIn("pending=1", text)
+        self.assertNotIn("make start", [line.strip() for line in text.splitlines()])
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_future_pending_work_is_visible_before_first_start(self):
+        self.prepare_first_install()
+        path = self.runtime / "pyfinder/state/scheduled_queries.sqlite3"
+        path.parent.mkdir(parents=True)
+        with sqlite3.connect(path) as connection:
+            connection.execute("CREATE TABLE event_tracker(status TEXT, next_query_time TEXT)")
+            connection.execute("INSERT INTO event_tracker VALUES ('pending','2999-01-01T00:00:00Z')")
+        text = self.human_check(1)
+        self.assertIn("pending=1", text)
+        self.assertNotIn("[ERROR] PyFinder queue", text)
 
     def test_report_only_invokes_read_only_boundaries(self):
         before = sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*"))
@@ -345,10 +455,30 @@ class CheckTests(unittest.TestCase):
         path.symlink_to(self.runtime / "missing.sqlite3")
         self.assertEqual(checks.backlog(path, caller_running=False)["status"], "blocked")
 
+    def test_orphaned_queue_sidecars_prevent_first_start_guidance(self):
+        self.prepare_first_install()
+        state = self.runtime / "pyfinder/state"
+        state.mkdir(parents=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix), patch.object(checks.sqlite3, "connect") as connect:
+                sidecar = state / ("scheduled_queries.sqlite3" + suffix)
+                sidecar.write_bytes(b"retained data")
+                text = self.human_check(1)
+                self.assertIn("[UNVERIFIED] PyFinder queue", text)
+                self.assertNotIn("make start", [line.strip() for line in text.splitlines()])
+                self.assertEqual(list(state.iterdir()), [sidecar])
+                self.assertEqual(sidecar.read_bytes(), b"retained data")
+                connect.assert_not_called()
+                sidecar.unlink()
+
     def test_active_or_sidecar_queue_is_never_opened(self):
-        path = self.runtime / "queue.sqlite3"
+        path = self.runtime / "pyfinder/state/scheduled_queries.sqlite3"
+        path.parent.mkdir(parents=True)
         path.write_bytes(b"closed database placeholder")
         with patch.object(checks.sqlite3, "connect") as connect:
+            next_step = self.human_check(2).split("NEXT STEP")[-1]
+            self.assertIn("make verify", next_step)
+            self.assertNotIn("make check", next_step)
             for running in (True, None):
                 self.assertEqual(checks.backlog(path, caller_running=running)["status"], "unverified")
             for suffix in ("-wal", "-shm", "-journal"):
@@ -366,8 +496,8 @@ class CheckTests(unittest.TestCase):
         text = checks.format_report(report)
         self.assertRegex(text.splitlines()[0], r"\bBLOCKED\b")
         self.assertIn(blocked["corrective_action"], text)
-        self.assertIn("global: USABLE", text)
-        self.assertIn("Regional routing:", text)
+        self.assertIn("[OK] global", text)
+        self.assertIn("Swiss area (switzerland.wkt) -> switzerland", text)
         self.assertNotIn("image_id", text)
         self.assertNotIn("eligible_failure_codes", text)
 

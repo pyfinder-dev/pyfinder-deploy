@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 from pathlib import Path
@@ -10,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from uuid import uuid4
 
 import deployment
@@ -82,6 +82,14 @@ with tempfile.TemporaryDirectory(prefix="pyfinder-boundary-") as temporary:
         import pyfinder
         from pyfinder import runtime
         assert runtime.SERVICE_ROOT == Path("/runtime/pyfinder"), "rebuild the stale PyFinder image"
+        # The offline image check uses scratch storage. Confirm that UID 1000
+        # can also use the actual caller folders before enabling live work.
+        for name in ("", "logs", "state", "playbacks", "runs"):
+            folder = runtime.SERVICE_ROOT / name
+            if not folder.is_dir() or folder.resolve() != folder:
+                raise RuntimeError(f"Missing or redirected PyFinder folder: {folder}")
+            with tempfile.NamedTemporaryFile(dir=folder):
+                pass
         package = Path(pyfinder.__file__).resolve().parent
         origins = installed_module_origins(package, context["modules"])
 
@@ -235,7 +243,7 @@ def cleanup_marker(path, nonce):
 
 def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome="SUCCESS"):
     """Run one disposable canonical caller; retain evidence outside the runtime."""
-    deployment.progress("Checking settings, shared inputs and availability of the pyfinder-docker name")
+    deployment.progress("Checking settings, shared inputs and the pyfinder-docker name.")
     runtime = deployment.service_runtime()
     if (fixture is None) != (event_id is None):
         raise deployment.DeploymentError("Calculation fixture and event ID must be supplied together")
@@ -260,7 +268,7 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
         raise deployment.DeploymentError("Use a fresh absolute evidence directory outside runtime with an existing resolved parent")
     if present():
         raise deployment.DeploymentError("Canonical pyfinder-docker exists; preserve it and arrange explicit replacement first")
-    deployment.progress("Caller verification: inspecting the installed image identity")
+    deployment.progress("Checking the installed PyFinder image and ShakeMap container.")
     image_id, python_version = image_context()
     service_image = deployment.require_shakemap_container(settings)
     # Probe the installed image's capabilities. Local uncommitted edits do not
@@ -268,7 +276,7 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
     modules = list(MODULES)
 
     evidence.mkdir(mode=0o700)
-    deployment.progress(f"Caller verification: retaining protected evidence in {evidence}")
+    deployment.progress(f"Saving the protected report in\n  {evidence}")
     nonce = uuid4().hex
     host_marker = inputs / (".pyfinder-boundary-" + nonce + "-host")
     caller_marker = inputs / (".pyfinder-boundary-" + nonce + "-caller")
@@ -317,14 +325,16 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
         launched = True
         process_deadline = 780 if fixture is not None else 120
         phase = f"running finite installed caller ({process_deadline} second process deadline)"
-        deployment.progress(f"Caller verification: {phase}")
+        deployment.progress(
+            f"Running a temporary PyFinder container (timeout {process_deadline} seconds)."
+        )
         completed = command(arguments, timeout=process_deadline, input=program, env=deployment.environment(settings))
         (evidence / "stdout.log").write_text(completed.stdout)
         (evidence / "stderr.log").write_text(completed.stderr)
         if completed.returncode:
             raise deployment.DeploymentError(f"Finite caller probe exited {completed.returncode}; inspect protected evidence")
         phase = "validating returned evidence and host-visible caller marker"
-        deployment.progress(f"Caller verification: {phase}")
+        deployment.progress("Checking the ShakeMap connection and shared input files.")
         rows = [line.split("=", 1)[1] for line in completed.stdout.splitlines()
                 if line.startswith("PYFINDER_CALLER_PROBE=")]
         if len(rows) != 1:
@@ -347,7 +357,7 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
     finally:
         # A failed/timeout probe must not leave a service-like container behind.
         # Cleanup errors remain visible without losing the original failure.
-        deployment.progress("Caller verification: cleaning only this probe's owned container and markers")
+        deployment.progress("Cleaning up this check's temporary container and files.")
         operations = []
         if launched:
             operations.append(lambda: cleanup_container(cidfile))
@@ -381,11 +391,21 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
     return result
 
 
+def report_path(value=None):
+    if value:
+        return Path(value)
+    parent = Path(tempfile.gettempdir()).resolve()
+    if parent.is_relative_to(deployment.ROOT.parent):
+        raise deployment.DeploymentError(
+            "Set TMPDIR to an existing writable directory outside the workspace and retry."
+        )
+    return parent / f"pyfinder-probe-{uuid4().hex}"
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = deployment.DeploymentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=deployment.ROOT / "deployment.env")
-    parser.add_argument("--evidence", type=Path, required=True,
-                        help="New report directory outside runtime. Use an absolute path with an existing resolved parent.")
+    parser.add_argument("--evidence", help="New absolute report directory. Defaults to temporary storage.")
     parser.add_argument("--calculation-fixture", type=Path,
                         help="Explicitly submit one synthetic native calculation from this JSON fixture")
     parser.add_argument("--event-id", help="Unused calculation ID in the form pyfinder-verification-..._t00000")
@@ -399,7 +419,11 @@ def main():
     expected_environment = deployment.ROOT.parent / ".venv"
     if Path(sys.prefix).resolve() != expected_environment.resolve():
         parser.error("Activate the existing .venv in the parent of this checkout; do not use system Python")
+    deployment.progress("Checking the connection from PyFinder to ShakeMap..."
+                        if arguments.calculation_fixture is None else
+                        "Testing a synthetic calculation against the running ShakeMap service...")
     try:
+        arguments.evidence = report_path(arguments.evidence)
         fixture = None
         if arguments.calculation_fixture is not None:
             try:
@@ -420,22 +444,36 @@ def main():
                fixture=fixture, event_id=arguments.event_id, expected_outcome=arguments.expect_native)
     except (deployment.DeploymentError, OSError, ValueError, subprocess.SubprocessError) as error:
         detail = str(error) if isinstance(error, deployment.DeploymentError) else type(error).__name__
-        print(
-            f"verify-caller: {detail}; "
-            "see docs/verification.md for prerequisites and evidence locations",
-            file=sys.stderr,
+        synthetic = arguments.calculation_fixture is not None
+        label = "Synthetic calculation" if synthetic else "PyFinder connection check"
+        deployment.failure(f"{label} failed. {detail}")
+        deployment.next_step(
+            "Review docs/verification.md and any saved summary.json and logs.",
+            "Check the playback workspace and any submitted job before retrying.\n"
+            "  Use a fresh --event-id and a new report folder." if synthetic else
+            "Fix the problem and retry with a new report folder.",
         )
         return 1
-    print(f"Finite installed caller checks passed. Report saved in {arguments.evidence}")
+    print("\n[OK] PyFinder reached ShakeMap and shared the input files.")
+    print(f"Report saved in\n  {arguments.evidence}", flush=True)
     if arguments.calculation_fixture is None:
-        print("No live processing or calculation ran. The temporary PyFinder container was removed.")
-        print(
-            "Run make check before enabling integration. Expect BLOCKED and a nonzero exit "
-            "because PyFinder is absent and integration is disabled. "
-            "See docs/verification.md for other findings."
+        print("No live processing or calculation ran. The temporary container was removed.",
+              flush=True)
+        deployment.next_step(
+            "Keep PYFINDER_SHAKEMAP_ENABLED=false and PyFinder absent.",
+            "These two conditions cause BLOCKED and a nonzero exit on first install.",
+            "Review any other findings before starting live work.",
+            "",
+            "make check" if arguments.config == deployment.ROOT / "deployment.env" else
+            "Run ./scripts/check-deployment.sh with --config and the same file.",
         )
     else:
-        print("Explicit fixture outcome matched; inspect retained evidence. No production workflow ran and no deployment readiness is claimed.")
+        print(f"[OK] The synthetic calculation matched the expected outcome ({arguments.expect_native}).",
+              flush=True)
+        deployment.next_step(
+            "Review the retained evidence. No production workflow ran.",
+            "This test cannot establish deployment readiness.",
+        )
     return 0
 
 

@@ -5,8 +5,8 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import textwrap
 from urllib.parse import quote
-
 
 
 def aggregate(statuses):
@@ -43,10 +43,22 @@ def backlog(path, *, caller_running):
     """
     if path.is_symlink():
         return {"status": "blocked", "reason": "Operational database path is a symlink; inspect its intended location"}
+    # A partial restore can leave only SQLite sidecars. Never describe that
+    # state as a fresh installation or suggest starting with an empty queue.
+    sidecars = (Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))
+    has_sidecars = any(item.is_symlink() or item.exists() for item in sidecars)
     if not path.exists():
-        return {"status": "usable", "reason": "No operational database exists; startup initializes an empty queue"}
-    if caller_running is not False or any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
-        return {"status": "unverified", "reason": "Queue may be active or have uncheckpointed state; no SQLite files were changed"}
+        if has_sidecars:
+            return {"status": "unverified", "reason": "SQLite sidecars remain without the scheduler database. "
+                    "Preserve the files and check the restore before starting PyFinder."}
+        return {"status": "usable", "reason": (
+            "PyFinder will start with an empty queue." if caller_running is False else
+            "No scheduler database found. Check PyFinder's status and the mounted state folder."
+        )}
+    if caller_running is True:
+        return {"status": "unverified", "reason": "PyFinder is running. This check skips the active database."}
+    if caller_running is not False or has_sidecars:
+        return {"status": "unverified", "reason": "The database may have an active writer or unsaved changes."}
     if path.is_symlink() or not path.is_file():
         return {"status": "blocked", "reason": "Operational database path is not a regular, non-symlink file"}
     try:
@@ -60,8 +72,8 @@ def backlog(path, *, caller_running):
         return {"status": "unverified", "reason": "Existing operational database schema could not be inspected read-only"}
     return {
         "status": "blocked" if due else "usable",
-        "reason": ("Overdue work will be processed on startup; decide whether to retain this queue before activation"
-                   if due else "No overdue pending work in the inspected closed queue"),
+        "reason": ("Review overdue work before starting PyFinder. It will resume at startup."
+                   if due else "No pending work is overdue."),
         "counts": counts,
         "overdue_pending": due,
     }
@@ -91,11 +103,15 @@ def profile_report(deployment, base_url, name):
     }
 
 
-def build_report(deployment, config_path):
+def build_report(deployment, config_path, *, for_display=False):
     """Collect independent installation facts; never repair or activate them."""
     findings = []
     profiles = {}
     warnings = []
+    states = {}
+    default_config = config_path == deployment.ROOT / "deployment.env"
+    setup = ("For a first installation, run make install." if default_config else
+             "Keep using --config with this file. See scripts/README.md#alternate-settings.")
 
     def add(component, name, status, reason, action, **details):
         findings.append({"component": component, "check": name, "status": status,
@@ -115,7 +131,7 @@ def build_report(deployment, config_path):
             "settings",
             "blocked",
             str(error),
-            "Run make setup for a new installation or compare existing settings with deployment.env.example",
+            f"Compare existing settings with deployment.env.example. {setup}",
             config_file=str(config_path),
         )
 
@@ -147,7 +163,7 @@ def build_report(deployment, config_path):
     except deployment.DeploymentError as error:
         invalid.add("runtime")
         add("deployment", "runtime", "blocked", str(error),
-            "Inspect runtime/ in this checkout. Run make setup for a new installation.",
+            f"Inspect runtime/ in this checkout. {setup}",
             resolved_path=str(deployment.PYFINDER_RUNTIME))
 
     # A failed Docker connection is not proof that either canonical container
@@ -160,7 +176,7 @@ def build_report(deployment, config_path):
     except deployment.DeploymentError:
         names = None
         add("deployment", "docker", "unverified", "Docker inventory is unavailable",
-            "Restore Docker access and rerun make check")
+            "Restore Docker access and repeat this check.")
     if names is not None:
         for component, image_name, container_name in (("pyfinder", "pyfinder:dev", "pyfinder-docker"),
                                                       ("shakemap", "shakemap-docker:latest", "shakemap-docker")):
@@ -173,21 +189,25 @@ def build_report(deployment, config_path):
             except deployment.DeploymentError:
                 image = None
                 add(component, "image", "unverified", "Canonical image could not be inspected",
-                    f"Inspect Docker access or run make build COMPONENT={component}", image=image_name)
+                    "Check Docker access and the image tag. Before rebuilding, follow the upgrade guide.",
+                    image=image_name)
             if container_name not in names:
+                states[component] = "absent"
                 if component == "pyfinder":
                     caller_running = False
                 add(component, "container", "blocked", "Canonical container is absent",
-                    ("Expected before first startup. Keep PyFinder absent and integration disabled "
-                     "until make verify-image and make verify-caller pass. See README.md before starting live work."
+                    ("Before first startup, check the image and connection with integration disabled."
                      if component == "pyfinder" else
-                     "For a new installation, download or import the global grids and run make finalize COMPONENT=shakemap. "
-                     "Use make start COMPONENT=shakemap only for a compatible installation already finalized."),
+                     "Check for a previously finalized service before rebuilding. "
+                     "See docs/installation-and-operations.md#retry-an-installation."),
                     container=container_name)
                 continue
             try:
                 container = deployment.inspect("container", container_name)
-                running = container.get("State", {}).get("Running") is True
+                state = container.get("State", {}).get("Running")
+                running = state is True
+                if isinstance(state, bool):
+                    states[component] = "running" if running else "stopped"
                 if component == "pyfinder":
                     caller_running = running
                 if running:
@@ -199,8 +219,8 @@ def build_report(deployment, config_path):
                     )
                 else:
                     action = (
-                        "For a compatible installation already finalized, use make start COMPONENT=shakemap. "
-                        "If finalization failed, correct the reported error before retrying. See README.md."
+                        "Restart only a compatible, finalized service. If finalization failed, "
+                        "see docs/installation-and-operations.md#retry-an-installation."
                     )
                 add(component, "container", "usable" if running else "blocked",
                     "Canonical container is running" if running else "Canonical container is stopped",
@@ -212,18 +232,19 @@ def build_report(deployment, config_path):
                         "Reconcile the reported settings without deleting mounted data")
                 elif invalid:
                     add(component, "wiring", "unverified", "Incomplete settings prevent a wiring comparison",
-                        "Correct the settings and rerun make check")
+                        "Correct the settings and repeat this check.")
             except deployment.DeploymentError:
                 add(component, "container", "unverified", "Canonical container inspection failed",
-                    "Restore Docker access and rerun make check", container=container_name)
+                    "Restore Docker access and repeat this check.", container=container_name)
 
     queue_path = deployment.PYFINDER_RUNTIME / "pyfinder/state/scheduled_queries.sqlite3"
     queue = backlog(queue_path, caller_running=caller_running)
     add("pyfinder", "queue", queue.pop("status"), queue.pop("reason"),
-        "Preserve existing work. Resolve any uncertainty about the queue and review overdue work before restarting.",
+        "Keep the database and its sidecar files intact. Review pending work while PyFinder is stopped.",
         resolved_path=str(queue_path), **queue)
 
     catalog = {}
+    prestart = False
     if not invalid:
         try:
             caller = caller_settings(deployment, settings)
@@ -246,6 +267,22 @@ def build_report(deployment, config_path):
             if not supported_catalog:
                 catalog = {}
 
+            # Only the inventory distinguishes an absent caller from a stopped
+            # one. PyFinder returns a populated settings record after validation.
+            # Never infer either fact from a blocked status or diagnostic prose.
+            if for_display and names is not None and "pyfinder-docker" not in names:
+                checks = caller.get("checks")
+                prestart = (
+                    settings["PYFINDER_SHAKEMAP_ENABLED"] == "false"
+                    and caller["status"] == "blocked"
+                    and caller.get("settings", {}).get("enabled") is False
+                    and bool(catalog)
+                    and isinstance(checks, list) and len(checks) == 1
+                    and isinstance(checks[0], dict)
+                    and checks[0].get("name") == "caller_settings"
+                    and checks[0].get("status") == "blocked"
+                )
+
             add(
                 "pyfinder",
                 "source_settings",
@@ -256,7 +293,7 @@ def build_report(deployment, config_path):
                     "PyFinder settings are incomplete or disabled"
                 ),
                 "Disabled integration is expected during installation checks. Correct any other settings errors. "
-                "Set PYFINDER_SHAKEMAP_ENABLED=true only when ready to start live processing.",
+                "Review the queue and email policy before enabling live processing.",
                 scope="source_configuration",
                 component_report=caller,
             )
@@ -264,7 +301,7 @@ def build_report(deployment, config_path):
             catalog = {}
             add("pyfinder", "source_settings", "unverified", "The component settings checker is unavailable",
                 "Confirm PYFINDER_REPOSITORY points to the intended checkout and activate the project Python environment; "
-                "use compatible PyFinder/deployment versions, then rerun make check")
+                "use compatible PyFinder/deployment versions, then repeat this check.")
     else:
         add("pyfinder", "source_settings", "unverified", "Invalid deployment settings prevent component validation",
             "Correct the reported settings before checking application configuration")
@@ -329,7 +366,7 @@ def build_report(deployment, config_path):
                                       "corrective_action": (
                                           "Ensure the canonical service is running and reachable; "
                                           "update it only if the running service lacks this endpoint, "
-                                          "then rerun make check; no native execution was performed"
+                                          "then repeat this check. No native execution was performed."
                                       )}]}
     else:
         add("shakemap", "configuration_checks", "unverified", "A valid service port is required for installed checks",
@@ -379,7 +416,7 @@ def build_report(deployment, config_path):
             recovery=recovery[name],
         )
 
-    return {
+    report = {
         "scope": "read_only_static", "status": aggregate([item["status"] for item in findings]),
         "findings": findings,
         "warnings": warnings,
@@ -395,62 +432,127 @@ def build_report(deployment, config_path):
                    "Source settings and static service findings do not prove installed caller behavior or scientific coverage",
                    "Every configured routing profile and global contributes to this static assessment"],
     }
+    if for_display:
+        report["prestart"] = prestart
+        report["container_states"] = states
+    return report
 
 
-def format_report(report):
+def format_report(report, *, default_config=True):
     """Keep routine operator output readable; structured details remain opt-in."""
     findings = report.get("findings", [])
-    lines = [f"Deployment check: {report['status'].upper()} (read-only static checks)"]
+    lines = [f"Read-only deployment check: {report['status'].upper()}"]
+
+    def detail_line(message):
+        # Keep file names, setting keys and URLs intact even on a narrow terminal.
+        lines.append(textwrap.fill(message, width=80, initial_indent="  ",
+                                   subsequent_indent="  ", break_long_words=False,
+                                   break_on_hyphens=False))
+
+    def marker(status):
+        return {"usable": "[OK]", "blocked": "[ERROR]"}.get(status, f"[{status.upper()}]")
+
+    def action_line(action):
+        detail_line("Action: " + action)
+
+    def queue_counts(item):
+        if "overdue_pending" in item:
+            detail_line(f"Overdue pending: {item['overdue_pending']}")
+        if item.get("counts"):
+            detail_line("Queue counts: " + ", ".join(
+                f"{name}={count}" for name, count in sorted(item["counts"].items())
+            ))
+            if item["counts"].get("processing"):
+                detail_line("[WARNING] Review 'processing' jobs. Startup marks abandoned jobs as failed.")
+
+    prestart = report.get("prestart", False)
+    if prestart:
+        lines.extend((
+            "\nEXPECTED BEFORE FIRST START",
+            "  The pyfinder-docker container is absent.",
+            "  PYFINDER_SHAKEMAP_ENABLED=false keeps integration disabled.",
+            "  These two conditions cause BLOCKED and a nonzero exit.",
+        ))
 
     # Compatibility warnings include both ignored and translated settings.
     if report.get("warnings"):
-        lines.append("\nSettings warnings:")
+        lines.append("\nSETTINGS WARNINGS")
         for warning in report["warnings"]:
-            lines.append("- " + warning)
+            detail_line(warning)
 
     # Show the reason and next action together. Component validation can explain
     # a failure more precisely than the deployment-level summary.
     issues = [item for item in findings if item["status"] != "usable"
-              and item["check"] != "routing_configuration"]
-    lines.append("\nRequired issues and actions:" if issues else "\nNo required static issues reported.")
+              and item["check"] != "routing_configuration"
+              and not (prestart and item["component"] == "pyfinder"
+                       and item["check"] in {"container", "source_settings"})]
+    if issues:
+        lines.append("\nREQUIRES ATTENTION")
+    labels = {"pyfinder": "PyFinder", "shakemap": "ShakeMap", "deployment": "Deployment"}
     for item in issues:
-        label = f"{item['component']} {item['check'].replace('_', ' ')}"
-        lines.append(f"- {item['status'].upper()} — {label}: {item['reason']}")
-        for detail in item.get("component_report", {}).get("checks", []):
-            if detail.get("reason"):
-                lines.append(f"  {detail['reason']}")
+        label = f"{labels[item['component']]} {item['check'].replace('_', ' ')}"
+        lines.append(f"{marker(item['status'])} {label}")
+        detail_line(item["reason"])
+        for detail in item.get("component_report", {}).get("checks") or []:
+            if isinstance(detail, dict) and detail.get("reason"):
+                detail_line(detail["reason"])
         location = [str(item[key]) for key in ("config_file", "key", "resolved_path") if item.get(key)]
         if location:
-            lines.append("  Location: " + " | ".join(location))
-        if "overdue_pending" in item:
-            lines.append(f"  Overdue pending: {item['overdue_pending']}; queue counts: "
-                         + ", ".join(f"{name}={count}" for name, count in sorted(item["counts"].items())))
-        lines.append(f"  Action: {item['corrective_action']}")
+            detail_line("Location: " + " | ".join(location))
+        if item["check"] == "queue":
+            queue_counts(item)
+        if item["check"] == "source_settings" and item["status"] == "blocked":
+            detail_line("Review PyFinder settings and correct any errors before startup.")
+        else:
+            action_line(item["corrective_action"])
 
-    passed = [f"{item['component']} {item['check'].replace('_', ' ')}" for item in findings
-              if item["status"] == "usable" and item["check"] != "routing_configuration"]
-    if passed:
-        lines.append("\nStatic checks passed: " + "; ".join(passed) + ".")
+    lines.append("")
+    for component, label in labels.items():
+        passed = [item["check"].replace("_", " ") for item in findings
+                  if item["component"] == component and item["status"] == "usable"
+                  and item["check"] not in {"routing_configuration", "queue"}]
+        if passed:
+            lines.append(textwrap.fill(f"[OK] {label}: " + ", ".join(passed),
+                                       width=80, subsequent_indent="  "))
+    # A queue can have pending work even when nothing is overdue yet.
+    for item in findings:
+        if item["check"] == "queue" and item["status"] == "usable":
+            lines.append("[OK] PyFinder queue")
+            detail_line(item["reason"])
+            queue_counts(item)
 
     profiles = report.get("configurations", {})
     catalog = report.get("regional_configurations", {})
-    lines.append("\nRegional routing: " + (
-        ", ".join(
-            f"{label} ({region['wkt']}) -> {region['configuration']}"
-            for label, region in sorted(catalog.items())
-        )
-        or "unverified"
-    ))
-    lines.append("Configurations (per-profile static capability):")
-    lines.append("  " + "; ".join(f"{name}: {profile['status'].upper()}"
-                                  for name, profile in profiles.items()) if profiles
-                 else "  No installed configuration diagnostics available.")
-    if any(name != "global" and profile["status"] != "usable"
+    lines.append("\nSTATIC PROFILE CHECKS")
+    if "global" in profiles:
+        lines.append(f"{marker(profiles['global']['status'])} global")
+    # On first install, keep successful routes out of the way. The full
+    # mapping remains available in JSON, including shared profiles.
+    passed_routes = 0
+    for label, region in sorted(catalog.items()):
+        name = region["configuration"]
+        status = profiles.get(name, {}).get("status", "unverified")
+        if prestart and status == "usable":
+            passed_routes += 1
+            continue
+        lines.append(textwrap.fill(f"{marker(status)} {label} ({region['wkt']}) -> {name}",
+                                   width=80, subsequent_indent="  ", break_long_words=False,
+                                   break_on_hyphens=False))
+    if passed_routes:
+        lines.append(f"[OK] Regional routes passing static checks: {passed_routes}")
+    if not catalog:
+        lines.append("[UNVERIFIED] No regional routing information.")
+    if not profiles:
+        lines.append("[UNVERIFIED] No installed configuration diagnostics available.")
+    # An unreachable service tells us nothing about the installed files.
+    if any(name != "global" and "capabilities" in profile and profile["status"] != "usable"
            for name, profile in profiles.items()):
         lines.extend((
-            "  Bundled regional files are examples. Supply your own compatible profiles for the routes you use.",
-            "  Edit runtime/shakemap/data/regional/<profile>/ on the host. Use /runtime/ paths inside the files.",
-            "  See docs/data-preparation.md#regional-file-checklist, then rerun make check.",
+            "  Bundled regional files are examples. Supply compatible profiles for the",
+            "  routes you use and test them with representative events.",
+            "  Edit runtime/shakemap/data/regional/<profile>/ on the host.",
+            "  Use /runtime/ paths inside those files.",
+            "  See docs/data-preparation.md#regional-file-checklist.",
         ))
 
     # The same missing endpoint can affect every profile. Group identical
@@ -466,29 +568,110 @@ def format_report(report):
             groups.append(([name], details))
     for names, details in groups:
         for detail in details:
-            lines.append(f"- {', '.join(names)}: {detail.get('reason', 'Static finding requires review')}")
+            detail_line(f"{', '.join(names)}: {detail.get('reason', 'Static finding requires review')}")
             for key, label in (("config_file", "File"), ("section", "Section"), ("key", "Key"),
                                ("reference", "Reference"), ("resolved_path", "Resolved path")):
                 if detail.get(key):
                     value = detail[key]
                     if isinstance(value, list):
                         value = " / ".join(str(part) for part in value)
-                    lines.append(f"  {label}: {value}")
+                    detail_line(f"{label}: {value}")
             if detail.get("corrective_action"):
-                lines.append(f"  Action: {detail['corrective_action']}")
+                action_line(detail["corrective_action"])
 
-    recovery = report.get("recovery", {})
-    lines.append("\nFallback: " + recovery.get("explanation", "Recovery has not been assessed."))
-    lines.append("  Installed caller recovery is unverified; global native success is not assured.")
-    lines.append("\nLimits: no native/provider/SMTP execution or runtime changes. Static checks do not prove")
-    lines.append("installed source freshness, scientific coverage or native success. Every configured routing")
-    lines.append("profile and global contributes to this assessment.")
-    lines.append("For full details, run ./scripts/check-deployment.sh --json")
+    lines.append("\nLIMITS")
+    if prestart:
+        detail_line("Static checks do not test a calculation or prove regional coverage. "
+                    "PyFinder tries a matching route first. Global recovery is not guaranteed.")
+    else:
+        recovery = report.get("recovery", {})
+        detail_line(recovery.get("explanation", "Recovery has not been assessed."))
+        lines.extend((
+            "  Recovery by the installed caller remains unverified.",
+            "  All configured profiles and global count toward this assessment.",
+            "  These checks cannot confirm installed code freshness or scientific coverage.",
+        ))
+    lines.extend((
+        "  No calculations, provider requests, email or runtime changes occurred.",
+        "",
+        "Full report in JSON",
+        "  ./scripts/check-deployment.sh --json" if default_config else
+        "  Add --json to the same command with --config.",
+        "",
+        "NEXT STEP",
+    ))
+    states = report.get("container_states", {})
+    caller, service = states.get("pyfinder"), states.get("shakemap")
+    if not default_config:
+        lines.extend((
+            "  Keep using --config with this file. Make targets read deployment.env.",
+            "  See scripts/README.md#alternate-settings.",
+        ))
+    elif ((service == "absent" and caller in {"running", "stopped"})
+          or (service == "stopped" and caller == "running")):
+        lines.extend((
+            "  PyFinder exists. If ShakeMap was finalized and its settings and image",
+            "  still match, restore the service with the command below. Otherwise see",
+            "  docs/installation-and-operations.md#retry-an-installation.",
+            "",
+            "  make start COMPONENT=shakemap",
+        ))
+    elif caller == service == "running":
+        lines.extend((
+            "  Both containers are running. Review the findings above, check the",
+            "  mounts and settings, then inspect the current EMSC listener log.",
+            "",
+            "  make verify",
+        ))
+    elif "stopped" in (caller, service):
+        lines.extend((
+            "  Stopped containers are expected during a planned shutdown.",
+            "  For a restart or a failed installation, see",
+            "  docs/installation-and-operations.md#retry-an-installation.",
+        ))
+    elif caller == service == "absent":
+        lines.extend((
+            "  For a new installation, run make install.",
+            "  For recovery, see docs/installation-and-operations.md#retry-an-installation.",
+        ))
+    elif prestart and not issues and profiles.get("global", {}).get("status") == "usable":
+        lines.extend((
+            "  Review the findings for the configurations you plan to use.",
+            "  The guided start checks the image and connection, then asks before",
+            "  enabling live processing and resuming scheduled work.",
+            "",
+            "  make start",
+        ))
+    elif caller == "absent" and service == "running" and not prestart:
+        lines.extend((
+            "  Check the findings before replacing or starting PyFinder.",
+            "  See docs/installation-and-operations.md#retry-an-installation.",
+        ))
+    elif report["status"] != "usable":
+        lines.extend((
+            "  Review the findings before starting or resuming PyFinder.",
+            "  See docs/verification.md#before-activation.",
+            "  After correcting any problems, repeat the check.",
+            "",
+            "  make check",
+        ))
+    else:
+        lines.extend((
+            "  With both containers running, check their images, mounts and settings.",
+            "  make verify",
+        ))
     return "\n".join(lines)
 
 
 def check(deployment, config_path, *, json_output=False):
     """Print the operator report; reserve success for known usable capabilities."""
-    report = build_report(deployment, config_path)
-    print(json.dumps(report, indent=2, sort_keys=True) if json_output else format_report(report))
+    if not json_output:
+        print("Checking settings, containers, service and queue...", flush=True)
+    report = build_report(deployment, config_path, for_display=not json_output)
+    if json_output:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        if report.get("prestart"):
+            print(deployment.stage_header(4))
+        print(format_report(report, default_config=config_path == deployment.ROOT / "deployment.env"))
     return {"usable": 0, "degraded": 0, "blocked": 1, "unverified": 2}[report["status"]]
