@@ -5,7 +5,8 @@ FinDer. It sends the selected solution to **ShakeMap**, which calculates maps
 and saves the results. Each runs in its own Docker container.
 
 - **First installation** — follow steps 1–5. Live processing starts only in step 5.
-- **Already installed** — [stop or restart](#stop-and-restart) or
+- **Already installed** — [migrate older container mounts](docs/installation-and-operations.md#upgrade-both-container-mounts),
+  [stop or restart](#stop-and-restart) or
   [upgrade PyFinder](#upgrade-the-caller).
 - **Preparing files** — see [data preparation](docs/data-preparation.md) for
   downloads, existing files and regional requirements.
@@ -19,17 +20,18 @@ The containers supply PyFinder, ParamWS, FinDer and ShakeMap. Docker needs
 
 **Choose a workspace with room for the data and results.** Keep all three
 repositories together. Both containers automatically share the same host
-folder, `pyfinder-deploy/runtime/`. Keep this folder inside the deployment
-checkout. A symbolic link won't work.
+folder, `pyfinder-deploy/runtime/`, mounted at `/runtime/` inside both
+containers. Keep this real directory at its original host location. The
+containers need no runtime directory in a user's home.
 
 ### Get the three repositories
 
 If you already have the repositories, open their common parent directory and
-skip the clones. For a new installation, change the example location if needed
-and run these commands.
+skip the clones. For a new installation, start in a writable directory where
+you want the workspace to live.
 
 ```sh
-PYFINDER_WORKSPACE="$HOME/pyfinder-workspace"
+PYFINDER_WORKSPACE="$PWD/pyfinder-workspace"
 mkdir -p "$PYFINDER_WORKSPACE"
 cd -P "$PYFINDER_WORKSPACE"
 git clone https://github.com/pyfinder-dev/pyfinder.git
@@ -198,10 +200,10 @@ lists both destinations and the optional inspection and validation commands.
 Finalization automatically prepares the [installation test data](docs/data-preparation.md#installation-test-data).
 It can download this separate package even if you imported both grids locally.
 
-> **Before rerunning** let accepted work finish and save any results you need
-> from the test ID `shakemap-docker-verification`. Finalization replaces earlier
-> results for that ID and may replace the service container. It also activates
-> any [staged grid replacements](docs/data-preparation.md#replace-an-existing-grid).
+> **Before rerunning** let accepted work finish. Finalization can replace the
+> service container and activates [staged grids](docs/data-preparation.md#replace-an-existing-grid).
+> The global test reuses its fixed ID and matching XML files. It archives
+> earlier results and stops if it finds conflicting inputs.
 
 ```sh
 make finalize COMPONENT=shakemap
@@ -251,9 +253,10 @@ Resolve other settings, service, global data and connection problems.
 If no scheduling database exists, PyFinder creates an empty queue at startup.
 Review the queue or email settings only if the report flags them.
 
-**Before relying on regional maps**, [check the ShakeMap profiles you use](docs/verification.md#check-a-regional-calculation).
-PyFinder automatically selects matching regions. The global test does not
-verify the separate grids and models that regional calculations may need.
+**The supplied regional files are non-operational examples.** For each route
+you intend to use, [supply a compatible profile](docs/data-preparation.md#regional-file-checklist)
+and [test a representative event](docs/verification.md#check-a-regional-calculation).
+PyFinder automatically requests matching profiles. A global test only checks the global setup.
 
 ## 5. Start and operate PyFinder
 
@@ -270,8 +273,8 @@ Once both containers are running, check their images, mounts and settings.
 make verify
 ```
 
-**Installation is complete when you see `Host preflight passed`.** Leave both
-containers running for live processing. If verification fails, see
+**`Host preflight passed` confirms the running containers and their wiring.**
+Verify the complete processing workflow separately. If verification fails, see
 [logs and troubleshooting](docs/installation-and-operations.md#logs-and-troubleshooting).
 
 If a selected regional profile fails because of a confirmed configuration

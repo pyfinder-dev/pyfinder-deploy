@@ -40,11 +40,11 @@ class CheckTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name).resolve()
-        self.runtime = self.root / "runtime"
+        self.runtime = self.root / "pyfinder-deploy/runtime"
         self.caller = self.root / "pyfinder"
         self.service = self.root / "shakemap"
         for path in (self.runtime, self.caller, self.service):
-            path.mkdir()
+            path.mkdir(parents=True)
         self.config = self.root / "deployment.env"
         self.settings = {
             "PYFINDER_REPOSITORY": str(self.caller), "SHAKEMAP_REPOSITORY": str(self.service),
@@ -55,7 +55,7 @@ class CheckTests(unittest.TestCase):
             "PYFINDER_SHAKEMAP_OVERWRITE": "true", "PYFINDER_ALERT_CONFIG": "",
         }
         self.write_settings()
-        self.start(patch.object(deployment, "ROOT", self.root))
+        self.start(patch.object(deployment, "ROOT", self.runtime.parent))
         self.start(patch.object(deployment, "PYFINDER_RUNTIME", self.runtime))
         self.inventory = self.start(patch.object(deployment, "run", return_value="pyfinder-docker\nshakemap-docker\n"))
         self.inspection = self.start(patch.object(deployment, "inspect", side_effect=self.inspect))
@@ -92,20 +92,30 @@ class CheckTests(unittest.TestCase):
         if resource == "image":
             return {"Id": name}
         component = "pyfinder" if name == "pyfinder-docker" else "shakemap"
-        mounts = [{"Type": "bind", "Source": str(self.runtime), "Destination": "/home/sysop/runtime", "RW": True}]
+        mounts = [{"Type": "bind", "Source": str(self.runtime), "Destination": "/runtime", "RW": True}]
         if component == "shakemap":
             mounts += [{"Type": "bind", "Source": str(self.runtime / "shakemap/data" / item),
-                        "Destination": f"/home/sysop/runtime/shakemap/data/{item}", "RW": False}
+                        "Destination": f"/runtime/shakemap/data/{item}", "RW": False}
                        for item in ("global", "regional", "test")]
-        environment = self.settings | {"PYFINDER_SHAKEMAP_INPUT_DIRECTORY": deployment.INPUT_TARGET}
+        environment = self.settings | {"PYFINDER_SHAKEMAP_INPUT_DIRECTORY": "/runtime/shakemap/data/inputs"}
+        entries = [f"{key}={value}" for key, value in environment.items()
+                   if key in deployment.APPLICATION_KEYS or key == "PYFINDER_ALERT_CONFIG"]
+        if component == "shakemap":
+            entries = ["RUNTIME_ROOT=/runtime", f"SHAKEMAP_SHARED_RUNTIME_ROOT={self.runtime}",
+                       "SHAKEMAP_IMAGE_ID=shakemap-docker:latest", "SHAKEMAP_MAX_CONCURRENT=10"]
         return {"Image": "pyfinder:dev" if component == "pyfinder" else "shakemap-docker:latest",
                 "State": {"Running": True}, "Mounts": mounts,
-                "Config": {"Env": [f"{key}={value}" for key, value in environment.items()
-                                   if key in deployment.APPLICATION_KEYS or key == "PYFINDER_ALERT_CONFIG"]}}
+                "HostConfig": {"PortBindings": {"9010/tcp": [{"HostIp": "", "HostPort": "9010"}]}},
+                "NetworkSettings": {"Ports": {"9010/tcp": [{"HostIp": "0.0.0.0", "HostPort": "9010"}]}},
+                "Config": {"Env": entries}}
 
     def get_json(self, url):
         if url.endswith("/healthz"):
             return {"ready": True}
+        if url.endswith("/config"):
+            return {"shared_service_root": str(self.runtime / "shakemap"),
+                    "identity": {"deployment": {"image_id": "shakemap-docker:latest"}},
+                    "maximum_running": 10}
         name = url.split("/")[-2]
         return {"configuration": name, "scope": "static", "native_execution": "not_run",
                 "status": self.profile_status.get(name, "NO_KNOWN_BLOCKERS"),
@@ -116,6 +126,26 @@ class CheckTests(unittest.TestCase):
 
     def report(self):
         return checks.build_report(deployment, self.config)
+
+    def test_healthy_service_still_requires_the_shared_host_runtime(self):
+        def mismatched_service(resource, name):
+            record = self.inspect(resource, name)
+            if name == "shakemap-docker":
+                record["Config"]["Env"][1] = "SHAKEMAP_SHARED_RUNTIME_ROOT=/runtime"
+            return record
+
+        self.inspection.side_effect = mismatched_service
+        self.http.side_effect = lambda url: (
+            self.get_json(url) | {"shared_service_root": "/runtime/shakemap"}
+            if url.endswith("/config") else self.get_json(url)
+        )
+        report = self.report()
+        self.assertEqual(report["status"], "blocked")
+        service = {item["check"]: item["status"] for item in report["findings"]
+                   if item["component"] == "shakemap"}
+        self.assertEqual(service["service_health"], "usable")
+        self.assertEqual(service["wiring"], "blocked")
+        self.assertEqual(service["service_configuration"], "blocked")
 
     def test_every_mapped_region_contributes_to_capability(self):
         self.profile_status.update(italy="BLOCKED", switzerland="INCOMPLETE")
@@ -292,7 +322,7 @@ class CheckTests(unittest.TestCase):
         command = self.inventory.call_args.args[0]
         self.assertEqual(command[:4], ["docker", "container", "ls", "--all"])
         self.assertTrue(all(call.args[0] in {"container", "image"} for call in self.inspection.call_args_list))
-        self.assertTrue(all(call.args[0].endswith(("/healthz", "/check")) for call in self.http.call_args_list))
+        self.assertTrue(all(call.args[0].endswith(("/healthz", "/config", "/check")) for call in self.http.call_args_list))
 
     def test_malformed_health_is_unknown_not_blocked(self):
         original = self.get_json
@@ -343,6 +373,7 @@ class CheckTests(unittest.TestCase):
 
     def test_profile_text_retains_actionable_locations_and_conditional_recovery(self):
         report = self.report()
+        report["configurations"]["italy"]["status"] = "blocked"
         report["configurations"]["italy"]["findings"] = [{
             "status": "BROKEN", "reason": "Missing module", "config_file": "/profiles/italy/model.conf",
             "section": ["modeling", "gmpe"], "key": "module", "reference": "regional.Model",
@@ -352,6 +383,8 @@ class CheckTests(unittest.TestCase):
         explanation = "Test-owned qualification: fallback requires confirmed eligible failure"
         report["recovery"]["explanation"] = explanation
         text = checks.format_report(report)
+        self.assertIn("runtime/shakemap/data/regional/", text)
+        self.assertIn("docs/data-preparation.md#regional-file-checklist", text)
         for value in ("/profiles/italy/model.conf", "modeling / gmpe", "regional.Model",
                       "/modules/regional.py", "Install the configured module", explanation):
             self.assertIn(value, text)

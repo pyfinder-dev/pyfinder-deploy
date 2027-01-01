@@ -30,8 +30,8 @@ help:
 	@echo '  make data COMPONENT=shakemap DATA_ACTION=stage prepares replacement grids.'
 	@echo '  Review them before finalizing again. See docs/data-preparation.md.'
 	@echo '  make test and make verify-native need extra dependencies. See docs/verification.md.'
-	@echo '  Finalization and make verify-native replace results for shakemap-docker-verification'
-	@echo '  and can stop ShakeMap on failure.'
+	@echo '  Finalization and make verify-native archive the previous global test result.'
+	@echo '  A failed verification can stop ShakeMap.'
 	@echo '  make reset permanently deletes all scheduler rows. See docs/installation-and-operations.md.'
 
 setup:

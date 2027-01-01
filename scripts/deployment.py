@@ -19,7 +19,9 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 PYFINDER_RUNTIME = ROOT / "runtime"
-INPUT_TARGET = "/home/sysop/runtime/shakemap/data/inputs"
+CONTAINER_RUNTIME = "/runtime"
+LEGACY_RUNTIME = "/home/sysop/runtime"
+INPUT_TARGET = f"{CONTAINER_RUNTIME}/shakemap/data/inputs"
 INPUT_KEY = "PYFINDER_SHAKEMAP_INPUT_DIRECTORY"
 CONFIGURED_APPLICATION_KEYS = (
     "PYFINDER_SHAKEMAP_ENABLED",
@@ -65,7 +67,25 @@ def absolute_directory(value, name, *, required=True):
     return path
 
 
-def read_settings(path, *, warning_handler=None):
+def require_launcher_runtime(repository=None):
+    """Match the sibling directory derived from PyFinder's physical launcher."""
+    # A fresh setup may have no repository settings yet. Even then, the
+    # launcher always selects a sibling checkout named pyfinder-deploy.
+    workspace = PYFINDER_RUNTIME.parent.parent
+    if repository:
+        try:
+            launcher = (Path(repository) / "scripts/pyfinder").resolve()
+        except (OSError, RuntimeError) as error:
+            raise DeploymentError("Cannot resolve the launcher in PYFINDER_REPOSITORY") from error
+        workspace = launcher.parent.parent.parent
+    if workspace / "pyfinder-deploy/runtime" != PYFINDER_RUNTIME:
+        raise DeploymentError(
+            "The PyFinder launcher would use a different runtime. "
+            "Keep pyfinder-deploy beside the PyFinder checkout and use its resolved path."
+        )
+
+
+def read_settings(path, *, warning_handler=None, for_stop=False):
     """Read literal values without interpreting shell quotes or substitutions."""
     try:
         contents = path.read_text(encoding="utf-8")
@@ -94,7 +114,7 @@ def read_settings(path, *, warning_handler=None):
     settings = {}
     # Existing installations may still have these lines. Never silently switch
     # an operator who specified a different path to another data directory.
-    old_paths = {"SHAKEMAP_RUNTIME_ROOT": PYFINDER_RUNTIME, INPUT_KEY: Path(INPUT_TARGET)}
+    input_paths = {Path(INPUT_TARGET), Path(LEGACY_RUNTIME) / "shakemap/data/inputs"}
     warned_saved_selector = False
     for number, line in enumerate(contents.splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
@@ -109,8 +129,11 @@ def read_settings(path, *, warning_handler=None):
                 warned_saved_selector = True
             continue
 
-        if separator and key in old_paths:
-            if value and Path(value) != old_paths[key]:
+        if separator and key in {"SHAKEMAP_RUNTIME_ROOT", INPUT_KEY}:
+            if for_stop:
+                continue
+            matches = Path(value) in input_paths if key == INPUT_KEY else Path(value) == PYFINDER_RUNTIME
+            if value and not matches:
                 raise DeploymentError(
                     f"Line {number} sets {key} to a different path. "
                     "Check where your data is stored before removing this line. "
@@ -133,6 +156,11 @@ def read_settings(path, *, warning_handler=None):
                 "shell syntax or edge whitespace"
             )
 
+        # Translate only the old caller subtree. The resulting file must
+        # pass the same containment and existence checks as a new setting.
+        if key == "PYFINDER_ALERT_CONFIG" and value.startswith(f"{LEGACY_RUNTIME}/pyfinder/"):
+            value = CONTAINER_RUNTIME + value.removeprefix(LEGACY_RUNTIME)
+            warn(f"Line {number} uses the old email path. Update its prefix to {CONTAINER_RUNTIME}/pyfinder/.")
         settings[key] = value
 
     return settings
@@ -153,18 +181,24 @@ def settings_problems(settings):
             continue
         try:
             absolute_directory(settings[key], key)
+            if key == "PYFINDER_REPOSITORY":
+                require_launcher_runtime(settings[key])
         except DeploymentError as error:
             problems.append((key, str(error)))
 
     alert_path = settings.get("PYFINDER_ALERT_CONFIG")
     if alert_path:
         path = Path(alert_path)
-        caller_root = Path("/home/sysop/runtime/pyfinder")
+        caller_root = Path(CONTAINER_RUNTIME) / "pyfinder"
         if not path.is_absolute() or ".." in path.parts or path == caller_root or not path.is_relative_to(caller_root):
-            problems.append(("PYFINDER_ALERT_CONFIG", "use a file inside /home/sysop/runtime/pyfinder or empty to disable"))
+            problems.append(("PYFINDER_ALERT_CONFIG", f"use a file inside {caller_root} or empty to disable"))
         else:
-            host_path = PYFINDER_RUNTIME / path.relative_to("/home/sysop/runtime")
-            if host_path.resolve() != host_path or not host_path.is_file():
+            host_path = PYFINDER_RUNTIME / path.relative_to(CONTAINER_RUNTIME)
+            try:
+                valid = host_path.resolve() == host_path and host_path.is_file()
+            except (OSError, RuntimeError):
+                valid = False
+            if not valid:
                 problems.append(("PYFINDER_ALERT_CONFIG", "mapped file is missing or uses symlinks; place the existing separate email configuration in caller runtime"))
 
     for key in ("PYFINDER_SHAKEMAP_ENABLED", "PYFINDER_SHAKEMAP_OVERWRITE"):
@@ -241,6 +275,7 @@ def environment(settings):
     # value into a component process or a newly created caller container.
     result.pop("PYFINDER_SHAKEMAP_CONFIGURATION", None)
     result.pop("SHAKEMAP_RUNTIME_ROOT", None)
+    result["SHAKEMAP_SHARED_RUNTIME_ROOT"] = str(PYFINDER_RUNTIME)
     result[INPUT_KEY] = INPUT_TARGET
     for key in CONFIGURED_APPLICATION_KEYS:
         result[key] = settings[key]
@@ -251,13 +286,15 @@ def environment(settings):
     return result
 
 
-def run(command, *, cwd, env=None, capture=False):
+def run(command, *, cwd, env=None, capture=False, timeout=None):
     # Only the executable and working directory are safe diagnostic context.
     # Arguments, captured stderr and environment values may contain secrets.
     executable = str(command[0])
     try:
         result = subprocess.run(command, cwd=cwd, env=env, text=True,
-                                capture_output=capture, check=False)
+                                capture_output=capture, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise DeploymentError(f"{executable} timed out. Check Docker access and retry.") from exc
     except OSError as exc:
         raise DeploymentError(
             f"Cannot execute {executable} from {cwd} ({type(exc).__name__}); "
@@ -272,18 +309,19 @@ def run(command, *, cwd, env=None, capture=False):
     return result.stdout if capture else None
 
 
-def helper(settings, component, filename, arguments=(), *, capture=False):
+def helper(settings, component, filename, arguments=(), *, capture=False, apply_settings=True):
     root = component_root(settings, component)
     script = root / "scripts" / filename
     progress(f"Delegating to {component} helper: {script}")
     result = run([str(script), *arguments], cwd=root,
-                 env=environment(settings), capture=capture)
+                 env=environment(settings) if apply_settings else None, capture=capture)
     progress(f"{component} helper completed: {filename}")
     return result
 
 
 def setup(destination=None):
     """Create only missing caller-owned directories and local configuration."""
+    require_launcher_runtime()
     paths = [PYFINDER_RUNTIME, PYFINDER_RUNTIME / "pyfinder"]
     paths += [PYFINDER_RUNTIME / "pyfinder" / name
               for name in ("state", "logs", "runs", "playbacks")]
@@ -321,6 +359,10 @@ def setup(destination=None):
             created = True
         except FileExistsError:
             created = False
+            # Check the launcher's host bind before creating even an empty
+            # caller tree. Existing operator settings are never rewritten.
+            settings = read_settings(destination, warning_handler=print)
+            require_launcher_runtime(settings.get("PYFINDER_REPOSITORY"))
 
         for path in paths:
             operation = "create runtime directory"
@@ -342,12 +384,6 @@ def setup(destination=None):
 
     print(f"Setup left {destination} unchanged.")
     print("When you run git pull, changes to deployment.env.example stay in the template.")
-    # Setup preserves local edits even when a setting needs attention. Use
-    # the same parser as the deployment commands to identify obsolete lines.
-    try:
-        read_settings(destination, warning_handler=print)
-    except DeploymentError as error:
-        print(f"Review your settings before deployment. {error}")
 
 
 def get_json(url):
@@ -359,7 +395,7 @@ def get_json(url):
 
 
 def inspect(resource, name):
-    output = run(["docker", resource, "inspect", name], cwd=ROOT, capture=True)
+    output = run(["docker", resource, "inspect", name], cwd=ROOT, capture=True, timeout=30)
     try:
         records = json.loads(output)
         if len(records) != 1 or not isinstance(records[0], dict):
@@ -372,25 +408,104 @@ def inspect(resource, name):
 def container_problems(settings, component, image, container):
     """Share canonical deployment wiring checks between verify and check."""
     problems = []
-    if container.get("Image") != image.get("Id"):
+    if not image.get("Id") or container.get("Image") != image["Id"]:
         problems.append("stale image; deliberate container replacement is required")
     runtime = PYFINDER_RUNTIME
-    expected = {(str(runtime), "/home/sysop/runtime", True)}
+    expected = {(str(runtime), CONTAINER_RUNTIME, True)}
     if component == "shakemap":
         expected |= {(str(runtime / "shakemap/data" / name),
-                      f"/home/sysop/runtime/shakemap/data/{name}", False)
+                      f"{CONTAINER_RUNTIME}/shakemap/data/{name}", False)
                      for name in ("global", "regional", "test")}
     mounts = {(item.get("Source"), item.get("Destination"), item.get("RW"))
               for item in container.get("Mounts", []) if item.get("Type") == "bind"}
     if mounts != expected or len(container.get("Mounts", [])) != len(expected):
-        problems.append("runtime mounts do not match reviewed settings")
-    if component == "pyfinder":
-        actual = dict(item.split("=", 1) for item in container.get("Config", {}).get("Env", []) if "=" in item)
-        expected_env = environment(settings)
-        for key in (*APPLICATION_KEYS, *OPTIONAL_KEYS):
-            if actual.get(key) != expected_env.get(key):
-                problems.append(f"{key} differs")
+        message = "runtime mounts do not match reviewed settings"
+        if any(target == LEGACY_RUNTIME for _, target, _ in mounts):
+            message += ". Preserve existing files and follow docs/installation-and-operations.md#upgrade-both-container-mounts"
+        problems.append(message)
+    # The service advertises the host path to clients, even though it reads
+    # the same files under /runtime. Reject missing or ambiguous settings.
+    actual = container.get("Config", {}).get("Env") or []
+    if component == "shakemap":
+        expected_env = {
+            "RUNTIME_ROOT": CONTAINER_RUNTIME,
+            "SHAKEMAP_SHARED_RUNTIME_ROOT": str(runtime),
+            "SHAKEMAP_IMAGE_ID": image.get("Id"),
+            "SHAKEMAP_MAX_CONCURRENT": settings["SHAKEMAP_MAX_CONCURRENT"],
+        }
+        # Match ShakeMap's fixed publish rule. For a running service, Docker
+        # also reports the effective mapping for each listening address.
+        port = settings["SHAKEMAP_PORT"]
+        bindings = container.get("HostConfig", {}).get("PortBindings")
+        if bindings != {"9010/tcp": [{"HostIp": "", "HostPort": port}]}:
+            problems.append("ShakeMap port binding differs from SHAKEMAP_PORT")
+        if container.get("State", {}).get("Running") is True:
+            published = container.get("NetworkSettings", {}).get("Ports") or {}
+            addresses = published.get("9010/tcp")
+            if not addresses or any(item.get("HostPort") != port for item in addresses):
+                problems.append("ShakeMap is not publishing 9010/tcp on SHAKEMAP_PORT")
+    else:
+        caller = environment(settings)
+        expected_env = {key: caller.get(key) for key in (*APPLICATION_KEYS, *OPTIONAL_KEYS)}
+    for key, value in expected_env.items():
+        entries = [item for item in actual if item.startswith(key + "=")]
+        required = [f"{key}={value}"] if value is not None else []
+        if entries != required:
+            problems.append(f"{key} differs")
     return problems
+
+
+def require_container(settings, component, image_name, container_name):
+    """Check the actual owner even if another service answers the HTTP port."""
+    image = inspect("image", image_name)
+    container = inspect("container", container_name)
+    if container.get("State", {}).get("Running") is not True:
+        raise DeploymentError(
+            f"{container_name}: canonical container is not running; no container was changed"
+        )
+    problems = container_problems(settings, component, image, container)
+    if problems:
+        raise DeploymentError(f"{container_name}: {problems[0]}; no container was changed")
+    print(f"{container_name}: inspected image identity and runtime mounts.")
+    return image["Id"]
+
+
+def service_configuration_problems(configuration, image_id, maximum):
+    """Compare /config with known host facts without printing service data."""
+    configuration = configuration if isinstance(configuration, dict) else {}
+    problems = []
+    if configuration.get("shared_service_root") != str(PYFINDER_RUNTIME / "shakemap"):
+        problems.append("shared_service_root")
+    identity = configuration.get("identity")
+    deployment = identity.get("deployment") if isinstance(identity, dict) else None
+    if image_id and (not isinstance(deployment, dict) or deployment.get("image_id") != image_id):
+        problems.append("identity.deployment.image_id")
+    running = configuration.get("maximum_running")
+    if maximum is not None and (type(running) is not int or running != int(maximum)):
+        problems.append("maximum_running")
+    return problems
+
+
+def require_shakemap_container(settings):
+    return require_container(settings, "shakemap", "shakemap-docker:latest", "shakemap-docker")
+
+
+def require_shakemap(settings):
+    """Check the service before either starting or verifying the live caller."""
+    image_id = require_shakemap_container(settings)
+    host_url = f"http://127.0.0.1:{settings['SHAKEMAP_PORT']}"
+    health = get_json(host_url + "/healthz")
+    if not isinstance(health, dict) or health.get("ready") is not True:
+        raise DeploymentError("ShakeMap does not report ready; inspect component status and finalization")
+    problems = service_configuration_problems(
+        get_json(host_url + "/config"), image_id, settings["SHAKEMAP_MAX_CONCURRENT"]
+    )
+    if problems:
+        raise DeploymentError(
+            "ShakeMap /config differs from this deployment for " + ", ".join(problems)
+            + ". Check the service port and running container before starting PyFinder."
+        )
+    return host_url
 
 
 def preflight(settings):
@@ -400,32 +515,12 @@ def preflight(settings):
     for name in ("state", "logs", "runs", "playbacks"):
         absolute_directory(str(PYFINDER_RUNTIME / "pyfinder" / name), "PyFinder runtime")
 
-    host_url = f"http://127.0.0.1:{settings['SHAKEMAP_PORT']}"
-    health = get_json(host_url + "/healthz")
+    host_url = require_shakemap(settings)
     configurations = get_json(host_url + "/configurations")
-    if not isinstance(health, dict) or health.get("ready") is not True:
-        raise DeploymentError("ShakeMap does not report ready; inspect component status and finalization")
     if not isinstance(configurations, dict) or not isinstance(configurations.get("configurations"), list):
         raise DeploymentError("ShakeMap configuration inventory is unavailable; no fallback is applied")
 
-    for component, image_name, container_name in (
-        ("shakemap", "shakemap-docker:latest", "shakemap-docker"),
-        ("pyfinder", "pyfinder:dev", "pyfinder-docker"),
-    ):
-        image = inspect("image", image_name)
-        container = inspect("container", container_name)
-
-        # Matching mounts and image bytes do not establish a running caller.
-        # Strict verification observes both owners and never starts either one.
-        if container.get("State", {}).get("Running") is not True:
-            raise DeploymentError(
-                f"{container_name}: canonical container is not running; no container was changed"
-            )
-
-        problems = container_problems(settings, component, image, container)
-        if problems:
-            raise DeploymentError(f"{container_name}: {problems[0]}; no container was changed")
-        print(f"{container_name}: inspected image identity and runtime mounts.")
+    require_container(settings, "pyfinder", "pyfinder:dev", "pyfinder-docker")
 
     print(
         "Host preflight passed. This checks running containers and settings. "
@@ -538,12 +633,29 @@ def dispatch(args):
         # Keep setup guidance ahead of the completion message in captured logs.
         sys.stdout.flush()
         return
-    progress(f"Reading configuration: {args.config}")
-    settings = load_settings(args.config)
     component = args.component
     if args.action in {"build", "data", "finalize", "start", "stop"} and component is None:
         raise DeploymentError("Select --component pyfinder or shakemap explicitly")
 
+    # Recovery commands address existing container names. They must remain
+    # available when moving a workspace or replacing stale runtime settings.
+    if args.action == "status":
+        run(["docker", "container", "ls", "--all", "--filter", "name=^/(pyfinder-docker|shakemap-docker)$",
+             "--format", "{{.Names}}\t{{.Status}}\t{{.Image}}"], cwd=ROOT)
+        print("Use make check for diagnostics or make verify to check both running containers.")
+        return
+    progress(f"Reading configuration: {args.config}")
+    if args.action == "stop":
+        settings = read_settings(args.config, for_stop=True)
+        key = f"{component.upper()}_REPOSITORY"
+        absolute_directory(settings.get(key, ""), key)
+        if component == "pyfinder":
+            helper(settings, component, "pyfinder", ["stop"], apply_settings=False)
+        else:
+            helper(settings, component, "stop-shakemap-docker.sh", apply_settings=False)
+        return
+
+    settings = load_settings(args.config)
     if args.action == "build":
         if component == "shakemap":
             helper(settings, component, "build-shakemap-docker.sh")
@@ -615,20 +727,12 @@ def dispatch(args):
                     "before you enable live processing with PYFINDER_SHAKEMAP_ENABLED=true."
                 )
             absolute_directory(str(service_runtime() / "shakemap/data/inputs"), "Shared ShakeMap inputs")
+            require_shakemap(settings)
             # The common parent bind already exposes these inputs to the caller.
             # Its component helper retains ownership of image/env compatibility
             # and lifecycle; do not require an invented second mount interface.
             helper(settings, component, "pyfinder", ["continuous"])
             progress("Once both containers are running, run make verify.")
-    elif args.action == "stop":
-        if component == "pyfinder":
-            helper(settings, component, "pyfinder", ["stop"])
-        else:
-            helper(settings, component, "stop-shakemap-docker.sh")
-    elif args.action == "status":
-        run(["docker", "container", "ls", "--all", "--filter", "name=^/(pyfinder-docker|shakemap-docker)$",
-             "--format", "{{.Names}}\t{{.Status}}\t{{.Image}}"], cwd=ROOT)
-        print("Use make check for diagnostics or make verify to check both running containers.")
     elif args.action == "verify":
         if not args.live:
             preflight(settings)
@@ -651,8 +755,8 @@ def main():
         epilog=(
             "Use make check for read-only diagnostics and make verify to check both running containers. "
             "verify --live --component pyfinder (make verify-image) uses an offline temporary container. "
-            "verify --live --component shakemap (make verify-native) runs a calculation, replaces "
-            "previous test results and can stop the service on failure."
+            "verify --live --component shakemap (make verify-native) archives the previous test "
+            "and can stop the service on failure."
         ),
     )
     parser.add_argument("action", choices=("setup", "build", "data", "finalize", "start", "stop", "status", "check", "verify", "reset"))

@@ -24,6 +24,7 @@ finally:
 
 
 IMAGE_ID = "sha256:" + "a" * 64
+SERVICE_IMAGE_ID = "sha256:" + "b" * 64
 CONTAINER_ID = "b" * 64
 
 
@@ -42,8 +43,12 @@ class CallerBoundaryTests(unittest.TestCase):
         runtime_patch = patch.object(probe.deployment, "PYFINDER_RUNTIME", self.runtime)
         runtime_patch.start()
         self.addCleanup(runtime_patch.stop)
+        service = patch.object(probe.deployment, "require_shakemap_container", return_value=SERVICE_IMAGE_ID)
+        self.service_check = service.start()
+        self.addCleanup(service.stop)
         self.settings = {
             "PYFINDER_REPOSITORY": str(self.source),
+            "SHAKEMAP_PORT": "9010", "SHAKEMAP_MAX_CONCURRENT": "3",
             "PYFINDER_SHAKEMAP_ENABLED": "false",
             "PYFINDER_SHAKEMAP_URL": "http://service.test:9010",
             "PYFINDER_SHAKEMAP_REQUEST_TIMEOUT_SECONDS": "30",
@@ -109,6 +114,11 @@ class CallerBoundaryTests(unittest.TestCase):
             name: "/installed/site-packages/pyfinder/" + name.replace(".", "/") + ".py"
             for name in context["modules"]
         }}
+        returned["service"] = {
+            "shared_service_root": str(self.runtime / "shakemap"),
+            "image_id": IMAGE_ID if self.behavior == "other-service" else SERVICE_IMAGE_ID,
+            "maximum_running": 3,
+        }
         if "calculation_fixture" in context:
             returned["calculation"] = self.calculation
         return result("PYFINDER_CALLER_PROBE=" + json.dumps(returned))
@@ -128,7 +138,10 @@ class CallerBoundaryTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--entrypoint") + 1], probe.PYTHON)
         self.assertEqual(arguments.count("--mount"), 1)
         self.assertEqual(arguments[arguments.index("--mount") + 1],
-                         f"type=bind,source={self.runtime},target=/home/sysop/runtime")
+                         f"type=bind,source={self.runtime},target=/runtime")
+        self.service_check.assert_called_once_with(self.settings)
+        self.assertEqual(self.context["service"]["shared_service_root"], str(self.runtime / "shakemap"))
+        self.assertEqual(options["env"]["PYFINDER_SHAKEMAP_INPUT_DIRECTORY"], "/runtime/shakemap/data/inputs")
         self.assertNotIn(str(self.source), arguments)
         self.assertEqual(options["timeout"], 120)
         self.assertEqual(options["env"]["PYFINDER_SHAKEMAP_ENABLED"], "false")
@@ -137,6 +150,13 @@ class CallerBoundaryTests(unittest.TestCase):
         self.assertEqual(list(self.inputs.iterdir()), [])
         self.assertTrue(json.loads((self.evidence / "summary.json").read_text())["passed"])
         self.assertEqual(self.evidence.stat().st_mode & 0o777, 0o700)
+
+    def test_shared_markers_do_not_excuse_a_different_service_image(self):
+        self.behavior = "other-service"
+        with self.assertRaises(probe.deployment.DeploymentError):
+            self.verify()
+        self.assertFalse(json.loads((self.evidence / "summary.json").read_text())["passed"])
+        self.assertEqual(list(self.inputs.iterdir()), [])
 
     def installed_origins(self, package, names, modules):
         # Execute the actual small import guard embedded in the container probe,
@@ -291,7 +311,8 @@ class CallerBoundaryTests(unittest.TestCase):
         self.assertEqual(options["timeout"], 780)
         self.assertEqual(arguments.count("--mount"), 1)
         self.assertEqual(self.context["calculation_fixture"]["configuration"], "france")
-        self.assertIn("/pyfinder/playbacks/" + event_id + "/", self.context["calculation_workspace"])
+        self.assertEqual(self.context["calculation_workspace"],
+                         f"/runtime/pyfinder/playbacks/{event_id}/shakemap-verification")
         self.assertEqual(result["calculation"]["outcome"], "FAILED")
         self.assertEqual(len(result["installed_modules"]), len(probe.MODULES) + 2)
 

@@ -26,9 +26,10 @@ class DeploymentTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name).resolve()
-        self.pyfinder = self.root / "source pyfinder"
-        self.shakemap = self.root / "source shakemap"
+        self.root = Path(self.temporary.name).resolve() / "pyfinder-deploy"
+        self.root.mkdir()
+        self.pyfinder = self.root.parent / "source pyfinder"
+        self.shakemap = self.root.parent / "source shakemap"
         self.runtime = self.root / "runtime"
         runtime_patch = patch.object(deployment, "PYFINDER_RUNTIME", self.runtime)
         runtime_patch.start()
@@ -250,6 +251,24 @@ class DeploymentTests(unittest.TestCase):
 
     def test_literal_repository_paths_and_consolidated_runtime_are_supported(self):
         self.assertEqual(deployment.load_settings(self.config), self.settings)
+
+    def test_saved_automatic_input_is_translated_without_changing_the_file(self):
+        original = self.config.read_text()
+        for value in ("/home/sysop/runtime/shakemap/data/inputs", "/runtime/shakemap/data/inputs",
+                      "/home/sysop/runtime/shakemap/data/inputs/",
+                      "/home/sysop/runtime/shakemap/data/inputs/."):
+            with self.subTest(value=value):
+                saved = original + f"PYFINDER_SHAKEMAP_INPUT_DIRECTORY={value}\n"
+                self.config.write_text(saved)
+                settings = deployment.load_settings(self.config)
+                self.assertEqual(deployment.environment(settings)["PYFINDER_SHAKEMAP_INPUT_DIRECTORY"],
+                                 "/runtime/shakemap/data/inputs")
+                self.assertEqual(self.config.read_text(), saved)
+        for suffix in ("/other", "/../inputs"):
+            self.config.write_text(original + "PYFINDER_SHAKEMAP_INPUT_DIRECTORY="
+                                   + "/home/sysop/runtime/shakemap/data/inputs" + suffix + "\n")
+            with self.subTest(suffix=suffix), self.assertRaises(deployment.DeploymentError):
+                deployment.load_settings(self.config)
 
     def test_shell_injection_is_refused_without_execution(self):
         marker = self.root / "injected"
@@ -515,6 +534,59 @@ class DeploymentTests(unittest.TestCase):
                 deployment.setup()
         self.assertEqual(list(self.runtime.iterdir()), [])
 
+    def test_wrong_checkout_and_redirected_launcher_fail_before_setup_or_start(self):
+        other = self.root.parent / "other checkout"
+        other_source = other / "pyfinder"
+        (other_source / "scripts").mkdir(parents=True)
+        (other_source / "scripts/pyfinder").touch()
+        launcher = self.pyfinder / "scripts/pyfinder"
+        launcher.symlink_to(other_source / "scripts/pyfinder")
+        self.settings.update(PYFINDER_SHAKEMAP_ENABLED="true", PYFINDER_SHAKEMAP_URL="http://service.test")
+        for checkout in (other_source, self.pyfinder):
+            self.settings["PYFINDER_REPOSITORY"] = str(checkout)
+            self.write_config()
+            before = self.config.read_bytes()
+            for action, component in (("setup", None), ("start", "pyfinder"), ("start", "shakemap")):
+                with (self.subTest(checkout=checkout, action=action, component=component),
+                      patch.object(deployment, "run") as run,
+                      patch.object(deployment, "get_json") as http,
+                      self.assertRaisesRegex(deployment.DeploymentError, "launcher")):
+                    deployment.dispatch(self.arguments(action, component))
+                run.assert_not_called()
+                http.assert_not_called()
+                self.assertEqual(self.config.read_bytes(), before)
+                self.assertEqual(list(self.runtime.iterdir()), [])
+                self.assertFalse((other / "pyfinder-deploy").exists())
+
+    def test_fresh_setup_refuses_renamed_deployment_before_initialization(self):
+        alternate = self.root.parent / "other-deployment"
+        alternate.mkdir()
+        with (patch.object(deployment, "ROOT", alternate),
+              patch.object(deployment, "PYFINDER_RUNTIME", alternate / "runtime"),
+              self.assertRaises(deployment.DeploymentError)):
+            deployment.setup()
+        self.assertEqual(list(alternate.iterdir()), [])
+
+    def test_status_and_stop_work_with_stale_paths(self):
+        self.settings.update(PYFINDER_SHAKEMAP_INPUT_DIRECTORY="/old-inputs",
+                             SHAKEMAP_RUNTIME_ROOT="/old-runtime",
+                             PYFINDER_ALERT_CONFIG="/home/sysop/runtime/pyfinder/missing.json")
+        self.write_config()
+        self.runtime.rmdir()
+        preserved = self.root / "previous-runtime"
+        preserved.mkdir()
+        self.runtime.symlink_to(preserved, target_is_directory=True)
+        with patch.object(deployment, "run") as run:
+            deployment.dispatch(self.arguments("status"))
+            deployment.dispatch(self.arguments("stop", "pyfinder"))
+            deployment.dispatch(self.arguments("stop", "shakemap"))
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(commands[0][:3], ["docker", "container", "ls"])
+        self.assertEqual(commands[1], [str(self.pyfinder / "scripts/pyfinder"), "stop"])
+        self.assertEqual(commands[2], [str(self.shakemap / "scripts/stop-shakemap-docker.sh")])
+        self.assertTrue(self.runtime.is_symlink())
+        self.assertEqual(list(preserved.iterdir()), [])
+
     def test_data_action_is_explicit_and_forwarded(self):
         self.configure_service()
         with patch.object(deployment, "helper") as helper:
@@ -545,11 +617,55 @@ class DeploymentTests(unittest.TestCase):
             PYFINDER_SHAKEMAP_URL="http://service.test:9010",
         )
         self.write_config()
-        with patch.object(deployment, "helper") as helper:
+        with (patch.object(deployment, "inspect", side_effect=self.preflight_records()[:2]),
+              patch.object(deployment, "get_json", side_effect=self.service_response) as http,
+              patch.object(deployment, "helper") as helper):
             deployment.dispatch(self.arguments("start", "pyfinder"))
             helper.assert_called_once_with(
                 self.settings, "pyfinder", "pyfinder", ["continuous"]
             )
+        self.assertEqual([call.args[0] for call in http.call_args_list],
+                         ["http://127.0.0.1:9010/healthz", "http://127.0.0.1:9010/config"])
+
+    def test_caller_start_requires_the_running_service_and_same_host_runtime(self):
+        self.settings.update(PYFINDER_SHAKEMAP_ENABLED="true", PYFINDER_SHAKEMAP_URL="http://service.test")
+        self.write_config()
+        for defect in (
+            "stopped", "old-target", "container-env", "host-env", "not-ready", "different-root",
+            "missing-root", "image-id", "maximum", "binding", "published",
+        ):
+            records = self.preflight_records()[:2]
+            health = {"ready": True}
+            config = self.service_response("http://127.0.0.1:9010/config")
+            if defect == "stopped":
+                records[1]["State"]["Running"] = False
+            elif defect == "old-target":
+                records[1]["Mounts"][0]["Destination"] = "/home/sysop/runtime"
+            elif defect == "container-env":
+                records[1]["Config"]["Env"][0] = "RUNTIME_ROOT=/home/sysop/runtime"
+            elif defect == "host-env":
+                records[1]["Config"]["Env"][1] = "SHAKEMAP_SHARED_RUNTIME_ROOT=/runtime"
+            elif defect == "binding":
+                records[1]["HostConfig"]["PortBindings"]["9010/tcp"][0]["HostPort"] = "19010"
+            elif defect == "published":
+                records[1]["NetworkSettings"]["Ports"]["9010/tcp"][0]["HostPort"] = "19010"
+            elif defect == "image-id":
+                config["identity"]["deployment"]["image_id"] = "other-service"
+            elif defect == "maximum":
+                config["maximum_running"] = 1
+            elif defect == "not-ready":
+                health["ready"] = False
+            elif defect == "different-root":
+                config["shared_service_root"] = "/runtime/shakemap"
+            else:
+                del config["shared_service_root"]
+            with (self.subTest(defect=defect),
+                  patch.object(deployment, "inspect", side_effect=records),
+                  patch.object(deployment, "get_json", side_effect=[health, config]),
+                  patch.object(deployment, "helper") as helper,
+                  self.assertRaises(deployment.DeploymentError)):
+                deployment.dispatch(self.arguments("start", "pyfinder"))
+            helper.assert_not_called()
 
     def test_disabled_caller_start_is_refused_before_commands(self):
         self.configure_service()
@@ -585,9 +701,11 @@ class DeploymentTests(unittest.TestCase):
     def test_environment_has_only_reviewed_adapter_settings(self):
         self.configure_service()
         with patch.dict(os.environ, {"PYFINDER_SHAKEMAP_ENABLED": "true",
+                                     "SHAKEMAP_SHARED_RUNTIME_ROOT": "/ambient",
                                      "PYFINDER_SHAKEMAP_INPUT_HOST_DIRECTORY": "/unreviewed"}):
             environment = deployment.environment(self.settings)
         self.assertEqual(environment["PYFINDER_SHAKEMAP_ENABLED"], "false")
+        self.assertEqual(environment["SHAKEMAP_SHARED_RUNTIME_ROOT"], str(self.runtime))
         self.assertNotIn("PYFINDER_SHAKEMAP_INPUT_HOST_DIRECTORY", environment)
 
     def test_optional_email_path_preserves_legacy_or_explicit_disabled_selection(self):
@@ -603,10 +721,18 @@ class DeploymentTests(unittest.TestCase):
         target = self.runtime / "pyfinder/config/email.json"
         target.parent.mkdir(parents=True)
         target.write_text("deliberately not parsed by deployment")
-        self.settings["PYFINDER_ALERT_CONFIG"] = "/home/sysop/runtime/pyfinder/config/email.json"
-        self.write_config()
-        self.assertEqual(deployment.load_settings(self.config), self.settings)
-        for value in ("relative.json", "/outside/email.json", "/home/sysop/runtime/pyfinder/../secret", "/home/sysop/runtime/pyfinder/missing.json"):
+        for root in ("/runtime", "/home/sysop/runtime"):
+            self.settings["PYFINDER_ALERT_CONFIG"] = root + "/pyfinder/config/email.json"
+            self.write_config()
+            original = self.config.read_bytes()
+            loaded = deployment.load_settings(self.config)
+            self.assertEqual(deployment.environment(loaded)["PYFINDER_ALERT_CONFIG"],
+                             "/runtime/pyfinder/config/email.json")
+            self.assertEqual(self.config.read_bytes(), original)
+        (target.parent / "alias.json").symlink_to(target)
+        for value in ("relative.json", "/outside/email.json", "/home/sysop/runtime/pyfinder/../secret",
+                      "/home/sysop/runtime/pyfinder/missing.json", "/home/sysop/runtime/pyfinder/config/alias.json",
+                      "/runtime/pyfinder/config/alias.json", "/runtime/pyfinder/../secret"):
             self.settings["PYFINDER_ALERT_CONFIG"] = value
             self.write_config()
             with self.assertRaises(deployment.DeploymentError):
@@ -644,16 +770,24 @@ class DeploymentTests(unittest.TestCase):
             (self.runtime / "pyfinder" / name).mkdir(parents=True, exist_ok=True)
 
         parent = {"Type": "bind", "Source": str(self.runtime),
-                  "Destination": "/home/sysop/runtime", "RW": True}
+                  "Destination": "/runtime", "RW": True}
+        port = self.settings["SHAKEMAP_PORT"]
+        maximum = self.settings["SHAKEMAP_MAX_CONCURRENT"]
         service = {
             "Image": "image-id",
             "Mounts": [parent.copy()],
             "State": {"Running": True},
+            "Config": {"Env": ["RUNTIME_ROOT=/runtime", f"SHAKEMAP_SHARED_RUNTIME_ROOT={self.runtime}",
+                               "SHAKEMAP_IMAGE_ID=image-id", f"SHAKEMAP_MAX_CONCURRENT={maximum}"]},
+            "HostConfig": {"PortBindings": {"9010/tcp": [{"HostIp": "", "HostPort": port}]}},
+            "NetworkSettings": {"Ports": {"9010/tcp": [
+                {"HostIp": address, "HostPort": port} for address in ("0.0.0.0", "::")
+            ]}},
         }
         for name in ("global", "regional", "test"):
             service["Mounts"].append({
                 "Type": "bind", "Source": str(self.runtime / "shakemap/data" / name),
-                "Destination": f"/home/sysop/runtime/shakemap/data/{name}", "RW": False,
+                "Destination": f"/runtime/shakemap/data/{name}", "RW": False,
             })
         caller_settings = self.settings | {"PYFINDER_SHAKEMAP_INPUT_DIRECTORY": deployment.INPUT_TARGET}
         caller = {
@@ -666,10 +800,21 @@ class DeploymentTests(unittest.TestCase):
         }
         return [{"Id": "image-id"}, service, {"Id": "image-id"}, caller]
 
+    def service_response(self, url):
+        endpoint = "http://127.0.0.1:" + self.settings["SHAKEMAP_PORT"]
+        return {
+            endpoint + "/healthz": {"ready": True},
+            endpoint + "/config": {
+                "shared_service_root": str(self.runtime / "shakemap"),
+                "identity": {"deployment": {"image_id": "image-id"}},
+                "maximum_running": int(self.settings["SHAKEMAP_MAX_CONCURRENT"]),
+            },
+            endpoint + "/configurations": {"configurations": ["global"]},
+        }[url]
+
     def check_preflight(self, records):
-        with patch.object(deployment, "get_json", side_effect=[
-            {"ready": True}, {"configurations": ["global"]},
-        ]), patch.object(deployment, "inspect", side_effect=records), \
+        with patch.object(deployment, "get_json", side_effect=self.service_response), \
+                patch.object(deployment, "inspect", side_effect=records), \
                 patch.object(deployment, "helper") as helper:
             try:
                 deployment.preflight(self.settings)
@@ -680,12 +825,18 @@ class DeploymentTests(unittest.TestCase):
         self.settings["PYFINDER_SHAKEMAP_ENABLED"] = "true"
         self.check_preflight(self.preflight_records())
 
+    def test_preflight_uses_configured_host_port_and_concurrency(self):
+        self.settings.update(SHAKEMAP_PORT="19010", SHAKEMAP_MAX_CONCURRENT="2")
+        self.check_preflight(self.preflight_records())
+
     def test_preflight_rejects_wrong_source_extra_bind_or_writable_service_data(self):
-        for defect in ("source", "extra-input", "service-data-rw", "missing-overlay"):
+        for defect in ("source", "old-target", "extra-input", "service-data-rw", "missing-overlay"):
             records = self.preflight_records()
             service, caller = records[1], records[3]
             if defect == "source":
                 caller["Mounts"][0]["Source"] = str(self.root / "old-runtime")
+            elif defect == "old-target":
+                caller["Mounts"][0]["Destination"] = "/home/sysop/runtime"
             elif defect == "extra-input":
                 caller["Mounts"].append({
                     "Type": "bind", "Source": str(self.runtime / "shakemap/data/inputs"),

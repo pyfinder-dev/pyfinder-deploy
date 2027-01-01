@@ -80,6 +80,8 @@ with tempfile.TemporaryDirectory(prefix="pyfinder-boundary-") as temporary:
          patch("subprocess.Popen", side_effect=AssertionError("subprocess forbidden")), \
          patch("smtplib.SMTP", side_effect=AssertionError("SMTP forbidden")):
         import pyfinder
+        from pyfinder import runtime
+        assert runtime.SERVICE_ROOT == Path("/runtime/pyfinder"), "rebuild the stale PyFinder image"
         package = Path(pyfinder.__file__).resolve().parent
         origins = installed_module_origins(package, context["modules"])
 
@@ -89,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix="pyfinder-boundary-") as temporary:
         settings = continuous_shakemap_configuration(pyfinderconfig)["shakemap"]
         assert settings["service-enabled"] is False, "probe requires disabled integration"
         inputs = Path(settings["input-directory"])
-        assert inputs == Path("/home/sysop/runtime/shakemap/data/inputs")
+        assert inputs == Path("/runtime/shakemap/data/inputs")
         assert (inputs / context["host_marker"]).read_text() == context["nonce"]
 
         # Exclusive creation proves this container's UID can write the actual
@@ -101,6 +103,17 @@ with tempfile.TemporaryDirectory(prefix="pyfinder-boundary-") as temporary:
         client = ShakeMapClient(settings["service-url"], timeout=10)
         health = client.health()
         assert health["ready"] is True, "service not ready"
+        # Compare the endpoint reached from this network before permitting
+        # even an explicitly requested fixture to submit work.
+        configuration = client.configuration()
+        service = {
+            "shared_service_root": configuration["shared_service_root"],
+            "image_id": configuration["identity"]["deployment"]["image_id"],
+            "maximum_running": configuration["maximum_running"],
+        }
+        assert type(service["maximum_running"]) is int and service == context["service"], (
+            "caller URL reaches a service with different runtime, image or concurrency"
+        )
         configurations = client.configurations()
 
         # This installed geometry check is separate from service inventory.
@@ -144,6 +157,7 @@ with tempfile.TemporaryDirectory(prefix="pyfinder-boundary-") as temporary:
                 - set(configurations["configurations"])
             ),
             "health": health, "configuration_listed": True,
+            "service": service,
             "shared_input_read_write": True, "integration_enabled": False,
         }
         if context.get("calculation_fixture") is not None:
@@ -248,6 +262,7 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
         raise deployment.DeploymentError("Canonical pyfinder-docker exists; preserve it and arrange explicit replacement first")
     deployment.progress("Caller verification: inspecting the installed image identity")
     image_id, python_version = image_context()
+    service_image = deployment.require_shakemap_container(settings)
     # Probe the installed image's capabilities. Local uncommitted edits do not
     # define an operator's installed release and must not gate verification.
     modules = list(MODULES)
@@ -259,14 +274,17 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
     caller_marker = inputs / (".pyfinder-boundary-" + nonce + "-caller")
     cidfile = evidence / "container.cid"
     context = {"python_version": python_version, "modules": modules,
+               "service": {"shared_service_root": str(runtime / "shakemap"),
+                           "image_id": service_image,
+                           "maximum_running": int(settings["SHAKEMAP_MAX_CONCURRENT"])},
                "nonce": nonce, "host_marker": host_marker.name,
                "caller_marker": caller_marker.name}
     if fixture is not None:
         modules.extend(("finderutils", "eventcontext"))
         context.update(
             calculation_fixture=fixture, event_id=event_id,
-            host_service=str(runtime / "shakemap"),
-            calculation_workspace=f"/home/sysop/runtime/pyfinder/playbacks/{event_id}/shakemap-verification",
+            host_service=context["service"]["shared_service_root"],
+            calculation_workspace=f"/runtime/pyfinder/playbacks/{event_id}/shakemap-verification",
         )
     # JSON is embedded as a Python string literal, never as shell code or an
     # application source mount. Only probe context and verification code travel.
@@ -277,7 +295,7 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
     arguments = ["docker", "run", "--rm", "--interactive", "--name", CONTAINER,
                  "--cidfile", str(cidfile), "--label", f"{LABEL}={OWNER}",
                  "--platform", "linux/amd64", "--pull=never", "--user", "1000:1000",
-                 "--mount", f"type=bind,source={runtime},target=/home/sysop/runtime",
+                 "--mount", f"type=bind,source={runtime},target={deployment.CONTAINER_RUNTIME}",
                  "--workdir", "/home/sysop", "--entrypoint", PYTHON]
     for key in deployment.APPLICATION_KEYS:
         arguments.extend(["--env", key])
@@ -312,6 +330,8 @@ def verify(settings, evidence, *, fixture=None, event_id=None, expected_outcome=
         if len(rows) != 1:
             raise deployment.DeploymentError("Finite caller probe produced no unique verified result")
         result = json.loads(rows[0])
+        if result.get("service") != context["service"]:
+            raise deployment.DeploymentError("Caller did not verify this deployment's ShakeMap service")
         if caller_marker.is_symlink() or caller_marker.read_text() != nonce:
             raise deployment.DeploymentError("Caller marker is not visible through the expected host inputs")
         result.update(image_id=image_id, runtime_root=str(runtime), host_shared_bytes_verified=True)

@@ -11,11 +11,12 @@ Follow the [installation guide](../README.md) for setup and startup. Use this
 table to find the check you need. Normal installation requires no host install
 of PyFinder or ParamWS.
 
-> **Keep the test ID free.** Both `make finalize COMPONENT=shakemap` and
-> `make verify-native` submit a global calculation named
-> `shakemap-docker-verification` with `--overwrite true`. Save any results you
-> need from that ID before rerunning either command. Prior results for this ID
-> are replaced without archiving.
+> **Reserve `shakemap-docker-verification` for the installation test.** Both
+> `make finalize COMPONENT=shakemap` and `make verify-native` keep this ID
+> fixed for reproducibility. Each run archives the previous result and gets
+> a new sequence. Allow disk space for those archives. The helpers reuse
+> matching XML files without replacing them. If inputs differ or include
+> extra files, preserve the directory and review it before retrying.
 
 | When | Check | What you learn |
 | --- | --- | --- |
@@ -289,9 +290,12 @@ can have at most 231 characters. These rules apply only to this helper.
 ```
 
 The JSON file supplies the origin time in UTC, location, magnitude, depth and
-station peak ground acceleration in cm/s². The helper submits once and follows
-the accepted sequence. If the result is uncertain, check the job before retrying.
-A timeout does not cancel accepted work.
+station peak ground acceleration in cm/s². Keep `network`, `station`, `channel`
+and `location` as separate JSON fields. The first observation has PyFinder
+identifier `XX.S01.HNE.00`. Its ShakeMap XML station code is `S01`.
+
+The helper submits once and follows the accepted sequence. If the result is
+uncertain, check the job before retrying. A timeout does not cancel accepted work.
 
 Inspect `summary.json` in your report folder. The default expected outcome is
 `SUCCESS`. The helper checks the selected profile, logs, provenance, required
@@ -346,10 +350,9 @@ the container, then tests the running service with a global calculation. It
 requires a running, finalized ShakeMap service. Host PyFinder and ParamWS
 are unnecessary.
 
-> **Plan for interruption.** This recheck replaces the results for
-> `shakemap-docker-verification` without archiving them. A failure during
-> container or service checks can mark ShakeMap unavailable and stop it.
-> Save any needed prior results and choose a time when interruption is safe.
+> **Plan for interruption.** The recheck archives the preceding test. A failure
+> during container or service checks can mark ShakeMap unavailable and stop it.
+> Choose a time when interruption is safe.
 
 Install ShakeMap's host test dependencies first. The command runs from the
 ShakeMap checkout because its requirements include the local package.

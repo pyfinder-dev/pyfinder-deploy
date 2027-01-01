@@ -264,7 +264,7 @@ def verify_terminal(record, files, fixture, workspace, host_service, local_servi
 
 
 def run_calculation(context, client, *, clock=time.monotonic, sleeper=time.sleep,
-                    local_service=Path("/home/sysop/runtime/shakemap")):
+                    local_service=Path("/runtime/shakemap")):
     """Submit once, persist locally, and observe only the accepted sequence."""
     from pyfinder.services.shakemap_inputs import PreparedShakeMapInputs
     from pyfinder.services.shakemap_workflow import ShakeMapWorkflow
@@ -279,7 +279,7 @@ def run_calculation(context, client, *, clock=time.monotonic, sleeper=time.sleep
     result = {"classification": "HARNESS_FAILED", "outcome": None,
               "workspace": str(workspace), "event_id": event_id, "deployment_ready": False}
     try:
-        if Path(client.configuration()["shared_service_root"]) != host_service:
+        if client.configuration()["shared_service_root"] != str(host_service):
             raise ValueError("Service advertises another underlying runtime")
         if fixture["configuration"] not in client.configurations()["configurations"]:
             raise ValueError("Explicit fixture configuration is unavailable")

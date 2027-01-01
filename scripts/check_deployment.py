@@ -153,6 +153,7 @@ def build_report(deployment, config_path):
     # A failed Docker connection is not proof that either canonical container
     # or image is absent. Settings and service diagnostics still continue.
     caller_running = None
+    service_image_id = None
     try:
         names = deployment.run(["docker", "container", "ls", "--all", "--format", "{{.Names}}"],
                                cwd=deployment.ROOT, capture=True).splitlines()
@@ -165,6 +166,8 @@ def build_report(deployment, config_path):
                                                       ("shakemap", "shakemap-docker:latest", "shakemap-docker")):
             try:
                 image = deployment.inspect("image", image_name)
+                if component == "shakemap":
+                    service_image_id = image.get("Id")
                 add(component, "image", "usable", "Canonical image can be inspected; source freshness is not inferred",
                     "Rebuild deliberately when deploying source changes", image=image_name, image_id=image.get("Id"))
             except deployment.DeploymentError:
@@ -205,7 +208,7 @@ def build_report(deployment, config_path):
                 if image is not None and not invalid:
                     wiring = deployment.container_problems(settings, component, image, container)
                     add(component, "wiring", "blocked" if wiring else "usable",
-                        "; ".join(wiring) if wiring else "Image, mounts and configured caller environment match",
+                        "; ".join(wiring) if wiring else "Image, mounts and required environment settings match",
                         "Reconcile the reported settings without deleting mounted data")
                 elif invalid:
                     add(component, "wiring", "unverified", "Incomplete settings prevent a wiring comparison",
@@ -300,6 +303,22 @@ def build_report(deployment, config_path):
         except deployment.DeploymentError:
             add("shakemap", "service_health", "unverified", "Service health could not be read",
                 "Inspect the service endpoint and canonical container; no service was started")
+        try:
+            configuration = deployment.get_json(base_url + "/config")
+            maximum = None if "SHAKEMAP_MAX_CONCURRENT" in invalid else settings["SHAKEMAP_MAX_CONCURRENT"]
+            differences = deployment.service_configuration_problems(configuration, service_image_id, maximum)
+            if differences:
+                status, reason = "blocked", "ShakeMap /config differs for " + ", ".join(differences)
+            elif service_image_id and maximum:
+                status, reason = "usable", "Service image, shared host directory and concurrency match"
+            else:
+                status, reason = "unverified", "Missing host settings or image identity prevent a full comparison"
+            add("shakemap", "service_configuration", status, reason,
+                "Check the published port, image and host runtime used by the service",
+                resolved_path=str(deployment.PYFINDER_RUNTIME / "shakemap"))
+        except deployment.DeploymentError:
+            add("shakemap", "service_configuration", "unverified", "ShakeMap /config could not be read",
+                "Inspect the service endpoint and verify its shared_service_root before starting PyFinder")
         for name in dict.fromkeys(["global", *requested]):
             try:
                 profiles[name] = profile_report(deployment, base_url, name)
@@ -383,10 +402,9 @@ def format_report(report):
     findings = report.get("findings", [])
     lines = [f"Deployment check: {report['status'].upper()} (read-only static checks)"]
 
-    # Warnings describe settings that had no effect. They do not participate
-    # in readiness aggregation or hide errors in the supported configuration.
+    # Compatibility warnings include both ignored and translated settings.
     if report.get("warnings"):
-        lines.append("\nWarnings (obsolete settings ignored):")
+        lines.append("\nSettings warnings:")
         for warning in report["warnings"]:
             lines.append("- " + warning)
 
@@ -427,6 +445,13 @@ def format_report(report):
     lines.append("  " + "; ".join(f"{name}: {profile['status'].upper()}"
                                   for name, profile in profiles.items()) if profiles
                  else "  No installed configuration diagnostics available.")
+    if any(name != "global" and profile["status"] != "usable"
+           for name, profile in profiles.items()):
+        lines.extend((
+            "  Bundled regional files are examples. Supply your own compatible profiles for the routes you use.",
+            "  Edit runtime/shakemap/data/regional/<profile>/ on the host. Use /runtime/ paths inside the files.",
+            "  See docs/data-preparation.md#regional-file-checklist, then rerun make check.",
+        ))
 
     # The same missing endpoint can affect every profile. Group identical
     # findings once while preserving all affected names and their statuses.

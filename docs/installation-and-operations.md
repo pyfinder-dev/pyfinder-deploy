@@ -6,7 +6,7 @@ when you need to change settings, resolve an error or maintain a running system.
 - [Connect PyFinder to ShakeMap](#settings-and-connectivity) or [configure email](#overwrite-and-email-settings)
 - [Prepare data](#data-initialization-and-ownership) or [fix permission errors](#fix-permission-errors)
 - [Customize regional coverage](#regional-configuration) or [install a ShakeMap model](#install-additional-shakemap-models)
-- [Upgrade PyFinder](#upgrade-the-caller), [find logs](#logs-and-troubleshooting) or [restart](#stop-and-restart)
+- [Upgrade both mounts](#upgrade-both-container-mounts), [upgrade PyFinder](#upgrade-the-caller), [find logs](#logs-and-troubleshooting) or [restart](#stop-and-restart)
 - [Reset the scheduler](#deliberate-scheduler-reset) or [run playback](#real-playback)
 
 ## Host prerequisites
@@ -162,7 +162,7 @@ The sender address also serves as the login.
 Set the **container path** in `deployment.env`.
 
 ```text
-PYFINDER_ALERT_CONFIG=/home/sysop/runtime/pyfinder/alerts.json
+PYFINDER_ALERT_CONFIG=/runtime/pyfinder/alerts.json
 ```
 
 - Use `tls` for a server that requires TLS from the start of the connection.
@@ -200,7 +200,7 @@ These files stay on the server. Requiring any of them blocks delivery.
 
 ```sh
 docker exec pyfinder-docker python3.12 -m pyfinder.services.alert_delivery \
-  --database /home/sysop/runtime/pyfinder/state/scheduled_queries.sqlite3 list
+  --database /runtime/pyfinder/state/scheduled_queries.sqlite3 list
 ```
 
 Pending deliveries may resume on restart. A changed audience can block pending
@@ -217,9 +217,9 @@ The helper checks the files and creates their destination folders.
 Finalization prepares the installation test data, copies missing regional
 profile folders and checks the grids inside ShakeMap.
 
-Docker mounts `pyfinder-deploy/runtime/` at `/home/sysop/runtime` inside both
-containers. This is one shared directory. You don't need to create a separate
-folder under `/home/sysop` on the host.
+Docker mounts `pyfinder-deploy/runtime/` at `/runtime` inside both containers.
+Keep the host directory at the same absolute path. ShakeMap uses that path
+in saved records and in the results returned to host tools.
 The account with user and group IDs `1000:1000` needs access to these paths.
 
 | Location under `runtime/` | Use |
@@ -229,9 +229,8 @@ The account with user and group IDs `1000:1000` needs access to these paths.
 | `shakemap/products/`, `shakemap/logs/`, `shakemap/.service/` | ShakeMap writes results, logs and job records here. |
 | `shakemap/data/global/`, `shakemap/data/regional/`, `shakemap/data/test/` | ShakeMap mounts these datasets read-only. PyFinder's shared mount does not enforce that restriction. |
 
-**Before repeating finalization**, let accepted work finish and preserve any previous
-`shakemap-docker-verification` results you need. Finalization may replace the
-ShakeMap container and overwrites that test ID. It activates any
+**Before repeating finalization**, let accepted work finish. Each run archives
+the preceding test result. Finalization may replace the ShakeMap container. It activates any
 [staged grids](data-preparation.md#replace-an-existing-grid), prepares directories
 and checks container access before running a global test.
 
@@ -397,6 +396,59 @@ Build with `make build COMPONENT=shakemap`, then follow the
 [finalization instructions](#data-initialization-and-ownership). Repeat the
 profile check and a representative calculation before using the model live.
 
+## Upgrade both container mounts
+
+Use this procedure once if an existing installation mounts the runtime in a
+container user's home. A restart preserves the old mounts. Keep the existing
+host checkout and directory in place. Never replace paths in saved jobs,
+databases, historical profiles, manifests or logs.
+
+1. **Drain work on the old versions.** Pause new submissions and incoming
+   alerts. Wait for active calculations, evidence capture and deliveries to
+   finish. Check the scheduler, outstanding submissions, input ownership and
+   ShakeMap queue. Resolve interrupted or uncertain work before proceeding.
+   Keep future schedules. An empty ShakeMap queue alone is insufficient.
+2. **Stop and preserve both containers.** Use the old release's
+   [stop procedure](#stop-and-restart). Confirm both containers have stopped
+   and inspect their images, mounts and writable layers.
+
+   ```sh
+   docker inspect --format '{{.Name}} {{.State.Status}} {{.Image}} {{json .Mounts}}' pyfinder-docker shakemap-docker
+   docker diff pyfinder-docker
+   docker diff shakemap-docker
+   ```
+
+   Verify that both use this checkout's real `runtime/` and that ShakeMap
+   also mounts the three read-only data folders. Preserve the previous images,
+   revisions, container-only files, `deployment.env` and a consistent backup of
+   the whole runtime, including hidden files, SQLite sidecars and permissions.
+   Check that you can restore the backup at the same absolute path.
+3. **Review before replacement.** Do not combine this change with staged
+   grid replacements, ownership repairs or unreviewed dependency and provider
+   upgrades. Check UID 1000 access first. Finalization can activate staged
+   grids and repair writable directories. Stop if either would change existing
+   data. For any operator profile you actually use, check that its active
+   references use the new container paths. Earlier automatic input and valid
+   alert-file settings are translated in memory. Use `/runtime/pyfinder/`
+   when next editing the alert path.
+4. **Replace only the verified, stopped containers.** After checking the
+   backups, remove the two stopped containers with
+   `docker rm pyfinder-docker shakemap-docker`. This discards their writable
+   layers. Keep the host directory and images. Use compatible revisions of
+   all three repositories, temporarily disable integration as for installation,
+   [build both images](../README.md#build-both-images), validate the existing
+   grids and [finalize ShakeMap](../README.md#start-shakemap-and-run-the-global-test).
+5. **Verify before resuming.** Follow the [caller checks](../README.md#4-check-pyfinder-before-starting-live-processing).
+   Verify retained events, archives, input and product checksums and the new
+   test sequence. Inspect the mounts for `/runtime` and confirm that ShakeMap's
+   `shared_service_root` still names the original host `runtime/shakemap`.
+   Resume only after checking pending work and the operators' chosen routes.
+
+If checks fail, keep intake closed. Preserve failure evidence, restore the
+original images, settings and consistent snapshot at its original location
+and recreate the previous deployment. Reconcile any newly accepted work
+before restoring a snapshot so it cannot be lost.
+
 ## Upgrade the caller
 
 The caller is the PyFinder container. Use this procedure when changing its
@@ -484,6 +536,16 @@ interpret each check, including expected issues before live startup.
 | `runtime/shakemap/.service/archive/<id>-<UTC>/service/logs/` | Earlier logs when a result was archived |
 | `runtime/pyfinder/logs/` and the paths PyFinder prints | Monitoring, providers and individual runs |
 | Report folder chosen for `make verify-caller` | `stdout.log`, `stderr.log` and `summary.json` |
+
+To check the stations sent to FinDer, open `pyfinder_amplitudes_to_Finder.txt`
+beside the input `data_0` in `runtime/pyfinder/runs/<calculation-id>/` or
+`runtime/pyfinder/playbacks/<calculation-id>/`. Check the header before
+reading the codes. New companions use `NET.STA.CHA.LOC`. Earlier PyFinder
+companions with a header starting `# SNCL` put location before channel.
+Five-column input follows the order of the companion from the same attempt.
+FinDer's processed `temp_data/<FinDer ID>/data_0` uses channel before location.
+A rerun can replace these inputs. For an earlier attempt, use its captured
+attachment if available. Keep historical files and queued attachments intact.
 
 For a quick check, run `docker logs --tail 100 pyfinder-docker` or
 `docker logs --tail 100 shakemap-docker`. For a failed installation, read

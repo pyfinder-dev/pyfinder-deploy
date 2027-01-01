@@ -135,7 +135,10 @@ make it compatible.
 
 ## Regional file checklist
 
-**Skip this section for the initial global installation.** PyFinder includes
+**Skip this section for the initial global installation.** The supplied files
+are non-operational examples. Supply compatible native files, grids and
+models for the profiles you choose. Use your own profile names and coverage.
+PyFinder includes
 the boundaries it uses to select profiles. The polygons below serve a separate
 purpose inside ShakeMap, where they select scientific models. A matching
 filename alone does not mean the files are interchangeable.
@@ -192,8 +195,10 @@ runtime/shakemap/data/regional/my_shakemap/
 └── select.conf
 ```
 
-The table lists the files named by the bundled configurations. Each also uses
-`topo_30sec.grd` for mapping. For a modified profile, follow its actual settings.
+The table describes the examples only. They illustrate keeping the named
+grid and `topo_30sec.grd` beside each profile's configuration files. Finalization
+does not supply those local grids. Reference an existing approved file directly
+to avoid storing a second copy.
 
 **Common polygons** are `california.wkt`, `taiwan.wkt`, `japan.wkt`, `china.wkt`,
 `new_zealand.wkt`, `chile.wkt` and `europe_share.wkt`.
@@ -222,20 +227,21 @@ Correct only the paths that need attention. For Italy, edit the copies under
 1. **Ground conditions.** If the approved grid is missing, you can copy it to
    `runtime/shakemap/data/regional/global_italy_vs30_clobber.grd`. To use
    this location, set `[data] vs30file` in `model.conf` to
-   `/home/sysop/runtime/shakemap/data/regional/global_italy_vs30_clobber.grd`.
+   `/runtime/shakemap/data/regional/global_italy_vs30_clobber.grd`.
    Multiple profiles can use the same approved file. Avoid adding a shared
    folder directly under `regional/` because ShakeMap lists folders as profiles.
 2. **Topography.** If the global grid is the intended map background, reuse it.
    In `products.conf`, set `[products][mapping][layers] topography` to
-   `/home/sysop/runtime/shakemap/data/global/topo/topo_30sec.grd`.
+   `/runtime/shakemap/data/global/topo/topo_30sec.grd`.
 3. **Polygons.** If you need to supply your own layers, copy the complete set for Italy into
    `runtime/shakemap/data/regional/italy/layers/`. In `select.conf`, set
-   `[layers] layer_dir` to `/home/sysop/runtime/shakemap/data/regional/italy/layers`.
+   `[layers] layer_dir` to `/runtime/shakemap/data/regional/italy/layers`.
    The default `<INSTALL_DIR>/data/layers` points inside each calculation's
    private directory. It cannot see newly copied polygons there automatically.
 
-Replace old `/home/shake/shakemap_data/...` references with the intended paths
-inside the container. Both containers see host `runtime/` as `/home/sysop/runtime/`.
+Older installations can contain paths under a previous container user's
+home. Edit only your active configuration after backing it up. Both containers
+see host `runtime/` as `/runtime/`.
 Make sure user and group `1000:1000` can read the files. Keep these polygons
 separate from the [boundaries PyFinder uses to choose a profile](installation-and-operations.md#regional-configuration).
 
@@ -276,9 +282,8 @@ until finalization activates the replacements.
 
 > **Before finalizing again**, stop incoming submissions and wait for accepted
 > jobs to finish. Finalization can replace the service container, activates
-> staged grids and overwrites the previous `shakemap-docker-verification`
-> calculation. A later failure can leave the service unavailable with the new
-> grids already installed.
+> staged grids and archives the preceding test calculation. A later failure
+> can leave the service unavailable with the new grids already installed.
 
 Run `make finalize COMPONENT=shakemap` when ready. It checks the newly active
 grids. After it succeeds, recheck affected profiles before

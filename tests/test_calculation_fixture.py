@@ -97,6 +97,13 @@ class CalculationFixtureTests(unittest.TestCase):
         self.assertEqual(list(self.workspace.iterdir()), [summary])
         self.workflow.submit.assert_not_called()
 
+    def test_container_private_root_prevents_workspace_and_submission(self):
+        self.client.configuration.return_value = {"shared_service_root": "/runtime/shakemap"}
+        result = self.run_fixture()
+        self.assertEqual(result["classification"], "HARNESS_FAILED")
+        self.assertFalse(self.workspace.exists())
+        self.workflow.submit.assert_not_called()
+
     def test_every_service_collision_prevents_workspace_and_post(self):
         for branch in ("data/inputs", "products", ".service/events", ".service/archive"):
             path = self.service / branch / (EVENT_ID + "-20260101" if branch.endswith("archive") else EVENT_ID)
